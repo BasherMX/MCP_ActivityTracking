@@ -58,6 +58,35 @@ Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el 
 1. Al hacer clic, el navegador abrirá **Visual Studio Code** y te pedirá confirmar la instalación del servidor `activity-tracking`.
 2. Al iniciar el servidor, VS Code abrirá automáticamente un **formulario emergente** para ingresar tu **usuario** y **contraseña** (oculta) de Activity Tracking, enviándolos de forma segura en los encabezados `X-Auth-Username` y `X-Auth-Password`.
 
+### Configuración para Antigravity y Codex (mismo servidor SSE)
+
+- **Antigravity** (`~/.gemini/antigravity/mcp_config.json` o desde el panel **MCP Servers**):
+
+```json
+{
+  "mcpServers": {
+    "activity-tracking": {
+      "serverUrl": "http://10.200.1.103:3333/sse",
+      "headers": {
+        "X-Auth-Username": "tu.usuario",
+        "X-Auth-Password": "tu_password"
+      }
+    }
+  }
+}
+```
+
+- **Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.activity-tracking]
+url = "http://10.200.1.103:3333/sse"
+
+[mcp_servers.activity-tracking.http_headers]
+X-Auth-Username = "tu.usuario"
+X-Auth-Password = "tu_password"
+```
+
 ---
 
 ## 🐳 Comandos de Podman (Construcción y Despliegue)
