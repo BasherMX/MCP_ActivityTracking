@@ -47,8 +47,8 @@ Si deseas tener disponible el servidor en cualquier ventana de VS Code sin neces
   ],
   "servers": {
     "sistema-seguimiento": {
-      "type": "sse",
-      "url": "http://172.20.117.246:3333/sse",
+      "type": "http",
+      "url": "http://10.200.1.103:3333/sse",
       "headers": {
         "X-Auth-Username": "${input:activity-tracking-username}",
         "X-Auth-Password": "${input:activity-tracking-password}"
@@ -67,7 +67,7 @@ Si deseas tener disponible el servidor en cualquier ventana de VS Code sin neces
 Para confirmar que el servicio central está activo, abre en el navegador o ejecuta en PowerShell:
 
 ```powershell
-Invoke-RestMethod -Uri 'http://172.20.117.246:3333/health'
+Invoke-RestMethod -Uri 'http://10.200.1.103:3333/health'
 ```
 
 Debe retornar un JSON con `"status": "ok"`.

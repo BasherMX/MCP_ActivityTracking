@@ -44,6 +44,14 @@ class SessionManager {
       };
       this.sessions.set(sessionId, session);
     } else {
+      if (
+        (username && session.username && session.username !== username) ||
+        (password && session.password && session.password !== password)
+      ) {
+        session.token = undefined;
+        session.tokenExpiresAt = undefined;
+        session.responsibleInfo = undefined;
+      }
       if (username) session.username = username;
       if (password) session.password = password;
       session.lastActiveAt = Date.now();

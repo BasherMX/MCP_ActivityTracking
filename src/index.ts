@@ -4,6 +4,7 @@ import express, { Request, Response } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -269,8 +270,67 @@ async function main() {
       }
     };
 
-    app.get('/sse', handleSseConnection);
-    app.get('/mcp', handleSseConnection);
+    // 2. Transporte moderno Streamable HTTP (Stateless con caché JWT por usuario)
+    // Compatible nativamente con VS Code (Copilot), OpenAI Codex y Antigravity sin caídas de stream
+    const handleStreamableHttpPost = async (req: Request, res: Response) => {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const { username, password } = extractCredentials(req);
+      const sessionKey = username
+        ? `http-user:${username.toLowerCase()}`
+        : `http-anon:${clientIp}`;
+      const session = sessionManager.getOrCreateSession(sessionKey, username, password);
+
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      const server = createMcpServer(session);
+
+      res.on('close', () => {
+        transport.close().catch(() => {});
+        server.close().catch(() => {});
+      });
+
+      try {
+        await runInSession(session, async () => {
+          await server.connect(transport);
+          await transport.handleRequest(req, res, req.body);
+        });
+      } catch (error: any) {
+        logger.error(
+          `Error en petición Streamable HTTP [Usuario: '${username || 'anónimo'}']:`,
+          error
+        );
+        if (!res.headersSent) {
+          res.status(500).json({
+            jsonrpc: '2.0',
+            error: { code: -32603, message: 'Internal server error' },
+            id: null,
+          });
+        }
+      }
+    };
+
+    const handleSseOrMethodNotAllowed = (req: Request, res: Response) => {
+      // Si el cliente ya negoció Streamable HTTP (envía mcp-protocol-version o mcp-session-id),
+      // responder 405 indica según la especificación MCP que el servidor opera en modo Stateless sin stream GET adicional.
+      if (req.headers['mcp-protocol-version'] || req.headers['mcp-session-id']) {
+        res.status(405).set('Allow', 'POST, DELETE').end();
+        return;
+      }
+      return handleSseConnection(req, res);
+    };
+
+    app.post('/mcp', handleStreamableHttpPost);
+    app.post('/sse', handleStreamableHttpPost);
+    app.delete('/mcp', (_req: Request, res: Response) => {
+      res.status(204).end();
+    });
+    app.delete('/sse', (_req: Request, res: Response) => {
+      res.status(204).end();
+    });
+    app.get('/sse', handleSseOrMethodNotAllowed);
+    app.get('/mcp', handleSseOrMethodNotAllowed);
 
     // 3. Endpoint POST para recepción de mensajes JSON-RPC
     app.post('/messages', async (req: Request, res: Response) => {
