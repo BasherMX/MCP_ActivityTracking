@@ -241,11 +241,23 @@ async function main() {
           });
         }
 
+        // Keep-alive cada 25s para evitar que clientes como VS Code (undici) cierren el stream por Body Timeout (5 min)
+        const keepAliveTimer = setInterval(() => {
+          if (!res.writableEnded) {
+            res.write(': keepalive\n\n');
+          }
+        }, 25_000);
+
         transport.onclose = () => {
+          clearInterval(keepAliveTimer);
           logger.info(`Conexión SSE cerrada para sesión: ${sessionId}`);
           transports.delete(sessionId);
           sessionManager.deleteSession(sessionId);
         };
+
+        res.on('close', () => {
+          clearInterval(keepAliveTimer);
+        });
 
         await server.connect(transport);
         logger.info(`Canal SSE activo y registrado [sessionId: ${sessionId}]`);
