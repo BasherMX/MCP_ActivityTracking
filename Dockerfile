@@ -12,8 +12,8 @@ RUN npm ci
 # Copiar código fuente
 COPY src/ ./src/
 
-# Compilar a JavaScript en dist/
-RUN npm run build
+# Compilar a JavaScript en dist/ (sin ejecutar prebuild/bump-version)
+RUN npx tsc
 
 # Purgar dependencias de desarrollo para reducir tamaño
 RUN npm prune --production
