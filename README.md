@@ -53,10 +53,14 @@ graph TD
 
 Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el repositorio ni instalar dependencias locales:
 
-👉 **[Instalar Activity Tracking MCP en VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22activity-tracking%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F10.200.1.103%3A3333%2Fsse%22%2C%22headers%22%3A%7B%22X-Auth-Username%22%3A%22%24%7Binput%3Aauth_username%7D%22%2C%22X-Auth-Password%22%3A%22%24%7Binput%3Aauth_password%7D%22%7D%2C%22inputs%22%3A%5B%7B%22id%22%3A%22auth_username%22%2C%22type%22%3A%22promptString%22%2C%22description%22%3A%22Usuario%20de%20Activity%20Tracking%20(ej.%20nombre.apellido)%22%2C%22password%22%3Afalse%7D%2C%7B%22id%22%3A%22auth_password%22%2C%22type%22%3A%22promptString%22%2C%22description%22%3A%22Contrase%C3%B1a%20de%20Activity%20Tracking%22%2C%22password%22%3Atrue%7D%5D%7D)**
+👉 **[Instalar Activity Tracking MCP en VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22activity-tracking%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F10.200.1.103%3A3333%2Fsse%22%2C%22headers%22%3A%7B%22X-Auth-Username%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_USER%7D%22%2C%22X-Auth-Password%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_PASS%7D%22%7D%7D)**
 
-1. Al hacer clic, el navegador abrirá **Visual Studio Code** y te pedirá confirmar la instalación del servidor `activity-tracking`.
-2. Al iniciar el servidor, VS Code abrirá automáticamente un **formulario emergente** para ingresar tu **usuario** y **contraseña** (oculta) de Activity Tracking, enviándolos de forma segura en los encabezados `X-Auth-Username` y `X-Auth-Password`.
+1. **Define tus credenciales una sola vez** como variables de entorno de usuario en PowerShell (sin guardarlas en texto plano en `mcp.json`) y reinicia VS Code:
+   ```powershell
+   [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_USER", "tu.usuario", "User")
+   [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_PASS", "tu_contraseña", "User")
+   ```
+2. Haz clic en el enlace superior para instalar el servidor `activity-tracking` en VS Code.
 
 ### Configuración para Antigravity y Codex (mismo servidor SSE)
 
