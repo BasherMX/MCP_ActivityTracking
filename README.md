@@ -55,11 +55,17 @@ Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el 
 
 👉 **[Instalar Activity Tracking MCP en VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22activity-tracking%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F10.200.1.103%3A3333%2Fsse%22%2C%22headers%22%3A%7B%22X-Auth-Username%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_USER%7D%22%2C%22X-Auth-Password%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_PASS%7D%22%7D%7D)**
 
-1. **Define tus credenciales una sola vez** como variables de entorno de usuario en PowerShell (sin guardarlas en texto plano en `mcp.json`) y reinicia VS Code:
-   ```powershell
-   [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_USER", "tu.usuario", "User")
-   [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_PASS", "tu_contraseña", "User")
-   ```
+1. **Define tus credenciales una sola vez** como variables de entorno de usuario (sin guardarlas en texto plano en `mcp.json`) y reinicia VS Code:
+   - **CMD (Símbolo del sistema):**
+     ```cmd
+     setx ACTIVITY_TRACKING_USER "tu.usuario"
+     setx ACTIVITY_TRACKING_PASS "tu_contraseña"
+     ```
+   - **PowerShell:**
+     ```powershell
+     [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_USER", "tu.usuario", "User")
+     [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_PASS", "tu_contraseña", "User")
+     ```
 2. Haz clic en el enlace superior para instalar el servidor `activity-tracking` en VS Code.
 
 ### Configuración para Antigravity y Codex (mismo servidor SSE)
