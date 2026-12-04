@@ -21,6 +21,7 @@ class AuthManager {
   private defaultToken: string | null = null;
   private defaultTokenExpiresAt: number | null = null;
   private defaultResponsibleInfo: ResponsibleDto | null = null;
+  private invalidatedTokens = new Set<string>();
 
   /**
    * Obtiene un token JWT válido para el contexto de usuario actual.
@@ -32,7 +33,13 @@ class AuthManager {
     const minLifeMs = 3 * 60 * 1000; // Al menos 3 minutos de vigencia
 
     // 1. Contexto de sesión multi-usuario activo
-    if (session && (session.username || session.token)) {
+    if (session?.token) {
+      if (!session.tokenExpiresAt || session.tokenExpiresAt - now > minLifeMs) {
+        return session.token;
+      }
+    }
+
+    if (session && session.username) {
       if (session.token && session.tokenExpiresAt && session.tokenExpiresAt - now > minLifeMs) {
         return session.token;
       }
@@ -64,6 +71,16 @@ class AuthManager {
     }
 
     // 2. Modo fallback (Stdio / Scripts directos usando .env)
+    const configuredToken = this.getConfiguredToken();
+    if (configuredToken) {
+      if (this.invalidatedTokens.has(configuredToken)) {
+        return null;
+      }
+      this.defaultToken = configuredToken;
+      this.defaultTokenExpiresAt = null;
+      return configuredToken;
+    }
+
     if (this.defaultToken && this.defaultTokenExpiresAt && this.defaultTokenExpiresAt - now > minLifeMs) {
       return this.defaultToken;
     }
@@ -78,6 +95,13 @@ class AuthManager {
     }
 
     return await this.authenticate(env.AUTH_USERNAME, env.AUTH_PASSWORD);
+  }
+
+  /**
+   * Obtiene el token personal configurado sin exponerlo en logs ni persistirlo.
+   */
+  private getConfiguredToken(): string {
+    return (env.ACTIVITY_TRACKING_TOKEN || env.MCP_TOKEN_TEMPORAL).trim();
   }
 
   /**
@@ -182,11 +206,18 @@ class AuthManager {
       if (session.username) {
         this.userAuthCache.delete(session.username.toLowerCase());
       }
+      if (session.token) {
+        this.invalidatedTokens.add(session.token);
+      }
       session.token = undefined;
       session.tokenExpiresAt = undefined;
       session.responsibleInfo = undefined;
     } else {
       logger.warn('Invalidando token por defecto en memoria tras error 401.');
+      const configuredToken = this.getConfiguredToken();
+      if (configuredToken) {
+        this.invalidatedTokens.add(configuredToken);
+      }
       this.userAuthCache.delete(env.AUTH_USERNAME.toLowerCase());
       this.defaultToken = null;
       this.defaultTokenExpiresAt = null;
@@ -200,6 +231,9 @@ class AuthManager {
   public getCurrentToken(): string | null {
     const session = getCurrentSession();
     if (session?.token) {
+      if (this.invalidatedTokens.has(session.token)) {
+        return null;
+      }
       return session.token;
     }
     if (session?.username) {
@@ -208,7 +242,11 @@ class AuthManager {
         return cached.token;
       }
     }
-    return this.defaultToken;
+    if (this.defaultToken && !this.invalidatedTokens.has(this.defaultToken)) {
+      return this.defaultToken;
+    }
+    const configuredToken = this.getConfiguredToken();
+    return configuredToken && !this.invalidatedTokens.has(configuredToken) ? configuredToken : null;
   }
 
   /**

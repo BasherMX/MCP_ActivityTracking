@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import express, { Request, Response } from 'express';
+import crypto from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
@@ -160,14 +161,26 @@ const transports = new Map<string, { transport: SSEServerTransport; server: Serv
 /**
  * Extrae credenciales de usuario de las cabeceras HTTP o query params.
  */
-function extractCredentials(req: Request): { username: string; password?: string } {
+interface RequestCredentials {
+  username: string;
+  password?: string;
+  token?: string;
+}
+
+function extractCredentials(req: Request): RequestCredentials {
+  const authorization = req.headers.authorization || '';
+  const bearerToken = authorization.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  const token = bearerToken || (req.headers['x-auth-token'] as string | undefined)?.trim();
+  if (token) {
+    return { username: '', token };
+  }
+
   let username = (req.headers['x-auth-username'] as string) || (req.query.username as string) || '';
   let password = (req.headers['x-auth-password'] as string) || (req.query.password as string) || '';
-
-  // Soporte adicional: Basic Auth en Authorization header
-  if (!username && req.headers.authorization?.startsWith('Basic ')) {
+  // Compatibilidad heredada: Basic Auth en Authorization header.
+  if (!username && authorization.startsWith('Basic ')) {
     try {
-      const b64 = req.headers.authorization.slice(6).trim();
+      const b64 = authorization.slice(6).trim();
       const decoded = Buffer.from(b64, 'base64').toString('utf8');
       const colonIdx = decoded.indexOf(':');
       if (colonIdx !== -1) {
@@ -180,6 +193,10 @@ function extractCredentials(req: Request): { username: string; password?: string
   }
 
   return { username: username.trim(), password: password || undefined };
+}
+
+function tokenSessionKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 async function main() {
@@ -218,20 +235,20 @@ async function main() {
     // 2. Endpoint SSE para suscripción y establecimiento de canal
     const handleSseConnection = async (req: Request, res: Response) => {
       const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      const { username, password } = extractCredentials(req);
+      const { username, password, token } = extractCredentials(req);
       logger.info(`Nueva conexión SSE desde ${clientIp} [Usuario solicitado: '${username || 'anónimo'}']`);
 
       try {
         const transport = new SSEServerTransport('/messages', res);
         const sessionId = transport.sessionId;
 
-        const session = sessionManager.getOrCreateSession(sessionId, username, password);
+        const session = sessionManager.getOrCreateSession(sessionId, username, password, token);
         const server = createMcpServer(session);
 
         transports.set(sessionId, { transport, server });
 
         // Si se enviaron credenciales en el handshake, autenticar en segundo plano para precargar JWT
-        if (username && password) {
+        if (token || (username && password)) {
           runInSession(session, async () => {
             try {
               await authManager.getValidToken();
@@ -274,11 +291,13 @@ async function main() {
     // Compatible nativamente con VS Code (Copilot), OpenAI Codex y Antigravity sin caídas de stream
     const handleStreamableHttpPost = async (req: Request, res: Response) => {
       const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      const { username, password } = extractCredentials(req);
-      const sessionKey = username
-        ? `http-user:${username.toLowerCase()}`
-        : `http-anon:${clientIp}`;
-      const session = sessionManager.getOrCreateSession(sessionKey, username, password);
+      const { username, password, token } = extractCredentials(req);
+      const sessionKey = token
+        ? `http-token:${tokenSessionKey(token)}`
+        : username
+          ? `http-user:${username.toLowerCase()}`
+          : `http-anon:${clientIp}`;
+      const session = sessionManager.getOrCreateSession(sessionKey, username, password, token);
 
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -352,10 +371,15 @@ async function main() {
       const session = sessionManager.getSession(sessionId);
 
       // Actualizar credenciales si vienen provistas en este request POST específico
-      const { username: postUser, password: postPass } = extractCredentials(req);
+      const { username: postUser, password: postPass, token: postToken } = extractCredentials(req);
       if (session) {
         if (postUser) session.username = postUser;
-        if (postPass) session.password = postPass;
+        if (postToken) {
+          session.token = postToken;
+          session.password = undefined;
+        } else if (postPass) {
+          session.password = postPass;
+        }
         session.lastActiveAt = Date.now();
       }
 

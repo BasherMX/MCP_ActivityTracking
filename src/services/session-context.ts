@@ -33,27 +33,34 @@ class SessionManager {
   /**
    * Obtiene una sesión existente o crea una nueva asociada al sessionId de transporte.
    */
-  public getOrCreateSession(sessionId: string, username = '', password = ''): UserSession {
+  public getOrCreateSession(sessionId: string, username = '', password = '', token = ''): UserSession {
     let session = this.sessions.get(sessionId);
     if (!session) {
       session = {
         sessionId,
         username,
-        password,
+        password: token ? undefined : password,
+        token: token || undefined,
         lastActiveAt: Date.now(),
       };
       this.sessions.set(sessionId, session);
     } else {
       if (
         (username && session.username && session.username !== username) ||
-        (password && session.password && session.password !== password)
+        (password && session.password && session.password !== password) ||
+        (token && session.token && session.token !== token)
       ) {
         session.token = undefined;
         session.tokenExpiresAt = undefined;
         session.responsibleInfo = undefined;
       }
       if (username) session.username = username;
-      if (password) session.password = password;
+      if (token) {
+        session.token = token;
+        session.password = undefined;
+      } else if (password) {
+        session.password = password;
+      }
       session.lastActiveAt = Date.now();
     }
     return session;

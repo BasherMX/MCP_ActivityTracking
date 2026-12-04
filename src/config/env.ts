@@ -24,6 +24,8 @@ const envSchema = z.object({
     .string()
     .default("true")
     .transform((val) => val.toLowerCase() === "true"),
+  ACTIVITY_TRACKING_TOKEN: z.string().default(""),
+  MCP_TOKEN_TEMPORAL: z.string().default(""),
   AUTH_USERNAME: z.string().default(""),
   AUTH_PASSWORD: z.string().default(""),
   DEFAULT_RESPONSIBLE_ID: z

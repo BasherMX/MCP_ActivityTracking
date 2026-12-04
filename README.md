@@ -40,7 +40,8 @@ graph TD
    - **Stdio:** Modo de compatibilidad para CLI y desarrollo offline.
 2. **Aislamiento Multi-Usuario en Memoria (`AsyncLocalStorage`):**
    - El servidor no almacena contraseñas en archivos `.env` ni variables de entorno del contenedor.
-   - Cada cliente envía sus credenciales dinámicas en encabezados `X-Auth-Username` y `X-Auth-Password`.
+   - Cada cliente puede enviar un token de acceso personal mediante `Authorization: Bearer <token>`.
+   - `X-Auth-Username` y `X-Auth-Password` se mantienen únicamente por compatibilidad heredada.
    - Los tokens JWT se generan y aíslan por sesión de usuario, eliminando colisiones en llamadas concurrentes.
 3. **Cero Polución en Producción:**
    - **Prioridad de Solo Lectura:** Endpoints `GET` para Work Items de Sprints, Actividades, Reuniones y Métricas.
@@ -53,18 +54,16 @@ graph TD
 
 Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el repositorio ni instalar dependencias locales:
 
-👉 **[Instalar Activity Tracking MCP en VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22activity-tracking%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F10.200.1.103%3A3333%2Fsse%22%2C%22headers%22%3A%7B%22X-Auth-Username%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_USER%7D%22%2C%22X-Auth-Password%22%3A%22%24%7Benv%3AACTIVITY_TRACKING_PASS%7D%22%7D%7D)**
+👉 **[Instalar Activity Tracking MCP en VS Code](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22activity-tracking%22%2C%22type%22%3A%22http%22%2C%22url%22%3A%22http%3A%2F%2F10.200.1.103%3A3333%2Fsse%22%2C%22headers%22%3A%7B%22Authorization%22%3A%22Bearer%20%24%7Benv%3AACTIVITY_TRACKING_TOKEN%7D%22%7D%7D)**
 
-1. **Define tus credenciales una sola vez** como variables de entorno de usuario (sin guardarlas en texto plano en `mcp.json`) y reinicia VS Code:
+1. **Define tu token una sola vez** como variable de entorno de usuario (sin guardarlo en texto plano en `mcp.json`) y reinicia VS Code:
    - **CMD (Símbolo del sistema):**
      ```cmd
-     setx ACTIVITY_TRACKING_USER "tu.usuario"
-     setx ACTIVITY_TRACKING_PASS "tu_contraseña"
+     setx ACTIVITY_TRACKING_TOKEN "TU_TOKEN_PERSONAL"
      ```
    - **PowerShell:**
      ```powershell
-     [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_USER", "tu.usuario", "User")
-     [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_PASS", "tu_contraseña", "User")
+     [Environment]::SetEnvironmentVariable("ACTIVITY_TRACKING_TOKEN", "TU_TOKEN_PERSONAL", "User")
      ```
 2. Haz clic en el enlace superior para instalar el servidor `activity-tracking` en VS Code.
 
@@ -78,8 +77,7 @@ Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el 
     "activity-tracking": {
       "serverUrl": "http://10.200.1.103:3333/sse",
       "headers": {
-        "X-Auth-Username": "tu.usuario",
-        "X-Auth-Password": "tu_password"
+        "Authorization": "Bearer ${env:ACTIVITY_TRACKING_TOKEN}"
       }
     }
   }
@@ -93,8 +91,7 @@ Conéctate directamente al servidor centralizado por **HTTP/SSE** sin clonar el 
 url = "http://10.200.1.103:3333/sse"
 
 [mcp_servers.activity-tracking.http_headers]
-X-Auth-Username = "tu.usuario"
-X-Auth-Password = "tu_password"
+Authorization = "Bearer ${env:ACTIVITY_TRACKING_TOKEN}"
 ```
 
 ---
