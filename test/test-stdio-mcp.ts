@@ -9,7 +9,7 @@ const serverPath = path.resolve(__dirname, '../dist/index.js');
 console.log('=== Iniciando Prueba de Integración MCP Stdio ===');
 console.log(`Ejecutable del servidor: ${serverPath}`);
 
-const child = spawn('node', [serverPath], {
+const child = spawn('node', [serverPath, '--stdio'], {
   stdio: ['pipe', 'pipe', 'inherit'], // stderr va a la consola, stdin/stdout son pipes
 });
 
@@ -49,13 +49,10 @@ child.stdout.on('data', (chunk) => {
         tools.forEach((t: any) => console.log(`   - ${t.name}`));
 
         // Paso 3: Probar invocación de herramienta
-        console.log('\nEjecutando tools/call track_create_activity (Dry-Run)...');
+        console.log('\nEjecutando tools/call track_get_product_process_template...');
         sendRpc('tools/call', {
-          name: 'track_create_activity',
-          arguments: {
-            description: 'Prueba de integración MCP Stdio sobre Comunidad Informática',
-            dryRun: true,
-          },
+          name: 'track_get_product_process_template',
+          arguments: {},
         });
       } else if (response.id === 3) {
         console.log('✅ tools/call exitoso. Contenido devuelto:');

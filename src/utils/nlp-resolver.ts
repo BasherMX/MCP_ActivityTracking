@@ -2,6 +2,11 @@ import { ActivityType, FALLBACK_ACTIVITY_TYPES } from '../config/constants.js';
 import { ProjectDto, ServiceDto, ResponsibleDto } from '../types/openapi.js';
 import { env } from '../config/env.js';
 import { authManager } from '../services/auth-manager.js';
+import { normalizeName } from './person-resolver.js';
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export interface InferredActivityData {
   projectId: number;
@@ -31,12 +36,12 @@ export function resolveResponsibleFromText(
     return { id: fallbackId, name: fallbackName };
   }
 
-  const lower = text.toLowerCase().trim();
+  const lower = normalizeName(text);
 
   // 1. Coincidencia por nombre completo
   for (const resp of liveResponsibles) {
     if (resp.fullName) {
-      const respLower = resp.fullName.toLowerCase();
+      const respLower = normalizeName(resp.fullName);
       if (lower.includes(respLower) || respLower.includes(lower)) {
         return { id: resp.id, name: resp.fullName };
       }
@@ -46,7 +51,7 @@ export function resolveResponsibleFromText(
   // 2. Coincidencia por palabras clave de nombre/apellidos (ej. "Adrian", "Garcia", "Richarte")
   for (const resp of liveResponsibles) {
     if (resp.fullName) {
-      const respLower = resp.fullName.toLowerCase();
+      const respLower = normalizeName(resp.fullName);
       const words = respLower.split(/\s+/).filter(w => w.length > 2);
       const matchedWords = words.filter(w => lower.includes(w));
       if (matchedWords.length >= 2) {
@@ -58,7 +63,7 @@ export function resolveResponsibleFromText(
   // 3. Coincidencia por username
   for (const resp of liveResponsibles) {
     if (resp.username) {
-      const userLower = resp.username.toLowerCase();
+      const userLower = normalizeName(resp.username);
       const userClean = userLower.replace('.', ' ');
       if (lower.includes(userLower) || lower.includes(userClean)) {
         return { id: resp.id, name: resp.fullName || resp.username };
@@ -89,12 +94,12 @@ export function resolveProjectFromText(
     return { id: defaultProjectId, name: 'Proyecto Predeterminado' };
   }
 
-  const lower = text.toLowerCase().trim();
+  const lower = normalizeName(text);
 
   // 1. Buscar coincidencia exacta por prefijo (ej. CI, PTO, SIM, SD, HUB, SIGI)
   for (const proj of liveProjects) {
     if (proj.prefix) {
-      const prefixRegex = new RegExp(`\\b${proj.prefix.toLowerCase()}\\b`, 'i');
+      const prefixRegex = new RegExp(`\\b${escapeRegex(normalizeName(proj.prefix))}\\b`, 'i');
       if (prefixRegex.test(lower)) {
         return { id: proj.id, name: proj.name || proj.prefix };
       }
@@ -104,7 +109,7 @@ export function resolveProjectFromText(
   // 2. Buscar coincidencia por nombre de proyecto o palabras clave principales
   for (const proj of liveProjects) {
     if (proj.name) {
-      const projLower = proj.name.toLowerCase();
+      const projLower = normalizeName(proj.name);
       // Si la frase del usuario contiene el nombre del proyecto o viceversa
       if (lower.includes(projLower) || projLower.includes(lower)) {
         return { id: proj.id, name: proj.name };
@@ -113,7 +118,7 @@ export function resolveProjectFromText(
       // Palabras significativas del proyecto (ignorando conectores comunes)
       const words = projLower.split(/\s+/).filter((w) => w.length > 3 && !['para', 'sobre', 'este', 'esta', 'sistema', 'apoyo', 'servicio', 'desarrollo', 'plataforma'].includes(w));
       for (const word of words) {
-        const wordRegex = new RegExp(`\\b${word}\\b`, 'i');
+        const wordRegex = new RegExp(`\\b${escapeRegex(word)}\\b`, 'i');
         if (wordRegex.test(lower)) {
           return { id: proj.id, name: proj.name };
         }

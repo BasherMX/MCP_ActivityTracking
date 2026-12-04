@@ -2,6 +2,9 @@
 
 import express, { Request, Response } from 'express';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
@@ -21,9 +24,45 @@ import {
 } from './services/session-context.js';
 import { authManager } from './services/auth-manager.js';
 
+const PACKAGE_VERSION = (() => {
+  try {
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    return pkg.version || '1.0.19';
+  } catch {
+    return '1.0.19';
+  }
+})();
+
+const SENSITIVE_ARG_KEYS = new Set([
+  'fileContentBase64',
+  'screenshotBase64',
+  'password',
+  'token',
+  'authToken',
+]);
+
+function sanitizeArgsForLog(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeArgsForLog);
+  }
+  if (value && typeof value === 'object') {
+    const sanitized: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_ARG_KEYS.has(k)) {
+        sanitized[k] = typeof v === 'string' ? `[REDACTED (${v.length} chars)]` : '[REDACTED]';
+      } else {
+        sanitized[k] = sanitizeArgsForLog(v);
+      }
+    }
+    return sanitized;
+  }
+  return value;
+}
+
 const AGENT_INSTRUCTIONS = `INSTRUCCIONES OPERATIVAS PARA ASISTENTES DE IA — Activity Tracking MCP (DCMTIC)
 
-Seguridad: toda operación de escritura (create/update/delete/advance/log/attach) tiene dryRun=true por defecto. Ejecuta primero en dry-run, valida el resultado, y solo entonces repite con dryRun:false.
+Seguridad: toda operación de escritura (create/update/delete/advance/log/attach) respeta DRY_RUN_MODE del servidor (por defecto false). Si el usuario pide simular antes de aplicar cambios reales, o si deseas validar un flujo complejo sin escribir en producción, pasa dryRun: true.
 
 1) IDENTIDAD DEL USUARIO ACTIVO Y ASIGNACIONES (REGLA FUNDAMENTAL):
    - Toda actividad, incidencia, registro de horas, avance de etapa, observación o reunión debe generarse y asignarse por defecto al usuario autenticado en la sesión activa. Omite 'responsibleId', 'responsibleName' y 'assignedToId' para que el sistema resuelva automáticamente la identidad del usuario logueado.
@@ -63,11 +102,15 @@ Seguridad: toda operación de escritura (create/update/delete/advance/log/attach
    - Para consultar el resumen diario real consolidado usa track_get_daily_report.
    - Para evaluar el balance de trabajo semanal/mensual usa track_get_capacity_workload (el porcentaje de captura debe mantenerse por encima del 60% de la capacidad esperada).
 
-7) REPORTE DE FALLAS TÉCNICAS Y PROPUESTAS DE MEJORA (ISSUES E IDEAS):
-   - Para reportar bugs o errores del sistema usa track_report_app_issue (con type: 'Issue', title, description, severity y captura opcional).
+7) REPORTE DE FALLAS TÉCNICAS Y PROPUESTAS DE MEJORA (BUGS E IDEAS):
+   - Para reportar bugs o errores del sistema usa track_report_app_issue (con type: 'Bug' —acepta 'Issue' como alias—, title, description, severity y captura opcional).
    - Para proponer nuevas funciones o mejoras institucionales usa track_submit_idea (o track_report_app_issue con type: 'Idea'), indicando title, description y opcionalmente captura de pantalla (screenshotBase64 o screenshotPath).
 
 8) Catálogo de tipos: el valor correcto para "Diseño" es el literal "Desing" (typo oficial del backend).
+
+9) VIGENCIA DEL TOKEN:
+   - Si el usuario pregunta cuántos días le quedan a su token o cuándo caduca, consulta track_get_catalogs({ catalog: 'user' }) y responde usando el campo 'tokenExpiration'.
+   - Si una respuesta de herramienta incluye un bloque [AVISO DE EXPIRACIÓN DE TOKEN], informa brevemente al usuario cuántos días le quedan para que renueve su token.
 
 Ver docs/AI_AGENT_NOTES.md para el detalle completo y ejemplos.`;
 
@@ -79,7 +122,7 @@ export function createMcpServer(session?: UserSession): Server {
   const server = new Server(
     {
       name: 'activity-tracking-mcp-server',
-      version: '1.0.0',
+      version: PACKAGE_VERSION,
     },
     {
       capabilities: {
@@ -101,7 +144,7 @@ export function createMcpServer(session?: UserSession): Server {
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: args } = request.params;
     logger.info(`Invocando herramienta MCP: '${name}'`);
-    logger.debug(`Argumentos:`, JSON.stringify(args));
+    logger.debug(`Argumentos:`, JSON.stringify(sanitizeArgsForLog(args)));
 
     // Determinar la sesión de usuario activa
     const activeSession =
@@ -114,14 +157,22 @@ export function createMcpServer(session?: UserSession): Server {
         const result = await handleToolCall(name, args);
         logger.info(`Herramienta '${name}' ejecutada con éxito.`);
 
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
-            },
-          ],
-        };
+        const content: Array<{ type: 'text'; text: string }> = [
+          {
+            type: 'text' as const,
+            text: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
+          },
+        ];
+
+        const tokenWarn = authManager.shouldEmitTokenExpirationWarning();
+        if (tokenWarn?.warningMessage) {
+          content.push({
+            type: 'text' as const,
+            text: `\n[AVISO DE EXPIRACIÓN DE TOKEN]: ${tokenWarn.warningMessage} (Por favor avisa brevemente al usuario en tu respuesta).`,
+          });
+        }
+
+        return { content };
       } catch (error: any) {
         logger.error(`Error ejecutando herramienta '${name}':`, error?.message || error);
         return {
@@ -175,7 +226,7 @@ function extractCredentials(req: Request): RequestCredentials {
   if (token) {
     return { username: username.trim(), token };
   }
-  let password = (req.headers['x-auth-password'] as string) || (req.query.password as string) || '';
+  let password = (req.headers['x-auth-password'] as string) || '';
   // Compatibilidad heredada: Basic Auth en Authorization header.
   if (!username && authorization.startsWith('Basic ')) {
     try {
@@ -213,18 +264,28 @@ async function main() {
   logger.info(`Usuario institucional por defecto: ${env.AUTH_USERNAME || '(Autenticación por sesión activa)'}`);
   logger.info('====================================================');
 
+  let httpServer: ReturnType<express.Express['listen']> | undefined;
+
   // Iniciar servidor HTTP/SSE si aplica
   if (transportMode === 'sse' || transportMode === 'both') {
     const app = express();
-    app.use(express.json());
+    app.set('trust proxy', true);
+    app.use(express.json({ limit: '10mb' }));
+
+    const cleanupTimer = setInterval(() => {
+      sessionManager.cleanupInactiveSessions();
+    }, 10 * 60 * 1000);
+    cleanupTimer.unref();
 
     // 1. Endpoint de verificación de estado
     app.get('/health', (_req: Request, res: Response) => {
       res.json({
         status: 'ok',
         server: 'activity-tracking-mcp-server',
+        version: PACKAGE_VERSION,
         transport: transportMode,
-        activeSessions: transports.size,
+        activeSessions: sessionManager.getActiveCount(),
+        sseTransports: transports.size,
         uptimeSeconds: Math.floor(process.uptime()),
         dryRunMode: env.DRY_RUN_MODE,
         apiBaseUrl: env.API_BASE_URL,
@@ -372,6 +433,17 @@ async function main() {
       // Actualizar credenciales si vienen provistas en este request POST específico
       const { username: postUser, password: postPass, token: postToken } = extractCredentials(req);
       if (session) {
+        const credsChanged =
+          (postUser && postUser !== session.username) ||
+          (postToken && postToken !== session.token) ||
+          (postPass && postPass !== session.password);
+
+        if (credsChanged) {
+          session.token = undefined;
+          session.tokenExpiresAt = undefined;
+          session.responsibleInfo = undefined;
+          session.lastTokenWarningAt = undefined;
+        }
         if (postUser) session.username = postUser;
         if (postToken) {
           session.token = postToken;
@@ -398,7 +470,7 @@ async function main() {
       }
     });
 
-    const httpServer = app.listen(env.PORT, env.HOST, () => {
+    httpServer = app.listen(env.PORT, env.HOST, () => {
       logger.info(`Servidor HTTP/SSE escuchando en http://${env.HOST}:${env.PORT}`);
       logger.info(`   -> Endpoint SSE: http://${env.HOST}:${env.PORT}/sse`);
       logger.info(`   -> Endpoint Health: http://${env.HOST}:${env.PORT}/health`);
@@ -427,7 +499,7 @@ async function main() {
   // Manejo de señales de terminación
   const shutdown = async () => {
     logger.info('Cerrando servidor MCP...');
-    for (const [sessionId, entry] of transports.entries()) {
+    for (const [, entry] of transports.entries()) {
       try {
         await entry.transport.close();
         await entry.server.close();
@@ -436,6 +508,9 @@ async function main() {
       }
     }
     transports.clear();
+    if (httpServer) {
+      await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+    }
     process.exit(0);
   };
 

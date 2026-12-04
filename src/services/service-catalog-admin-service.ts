@@ -11,7 +11,7 @@ export class ServiceCatalogAdminService {
 
   public async createService(
     data: { name: string; description?: string },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = { name: data.name, description: data.description };
@@ -35,7 +35,7 @@ export class ServiceCatalogAdminService {
   public async updateService(
     id: number,
     data: { name?: string; description?: string },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -48,7 +48,7 @@ export class ServiceCatalogAdminService {
     }
 
     await authManager.getValidToken();
-    const existing = await apiClient.get(`/api/v1/Services/${id}`).then((r) => r.data).catch(() => ({}));
+    const existing = await apiClient.get(`/api/v1/Services/${id}`).then((r) => r.data);
     const payload = {
       name: data.name ?? existing.name,
       description: data.description ?? existing.description,
@@ -58,7 +58,7 @@ export class ServiceCatalogAdminService {
     return response.data;
   }
 
-  public async deleteService(id: number, dryRun = false): Promise<any> {
+  public async deleteService(id: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {
@@ -93,7 +93,7 @@ export class ServiceCatalogAdminService {
       processFlowMarkdown?: string;
       isProposal?: boolean;
     },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = {
@@ -132,7 +132,7 @@ export class ServiceCatalogAdminService {
       processFlowMarkdown?: string;
       isProposal?: boolean;
     },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -148,7 +148,7 @@ export class ServiceCatalogAdminService {
     }
 
     await authManager.getValidToken();
-    const existing = await this.getProductById(id).catch(() => ({}));
+    const existing = await this.getProductById(id);
     const payload = {
       name: data.name ?? existing.name,
       isProposal: data.isProposal ?? existing.isProposal ?? false,
@@ -161,7 +161,7 @@ export class ServiceCatalogAdminService {
     return response.data;
   }
 
-  public async deleteProduct(id: number, dryRun = false): Promise<any> {
+  public async deleteProduct(id: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {
@@ -191,7 +191,7 @@ export class ServiceCatalogAdminService {
       isActive?: boolean;
       isRepeatable?: boolean;
     },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = {
@@ -226,7 +226,7 @@ export class ServiceCatalogAdminService {
       isActive?: boolean;
       isRepeatable?: boolean;
     },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -239,7 +239,7 @@ export class ServiceCatalogAdminService {
     }
 
     await authManager.getValidToken();
-    const existing = await apiClient.get(`/api/v1/process-stages/${id}`).then((r) => r.data).catch(() => ({}));
+    const existing = await apiClient.get(`/api/v1/process-stages/${id}`).then((r) => r.data);
     const payload = {
       name: data.name ?? existing.name,
       description: data.description ?? existing.description,
@@ -251,7 +251,7 @@ export class ServiceCatalogAdminService {
     return response.data;
   }
 
-  public async deleteProcessStage(id: number, dryRun = false): Promise<any> {
+  public async deleteProcessStage(id: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {

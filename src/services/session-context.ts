@@ -9,6 +9,7 @@ export interface UserSession {
   tokenExpiresAt?: number;
   responsibleInfo?: ResponsibleDto | null;
   lastActiveAt: number;
+  lastTokenWarningAt?: number;
 }
 
 export const sessionAsyncStorage = new AsyncLocalStorage<UserSession>();
@@ -48,11 +49,12 @@ class SessionManager {
       if (
         (username && session.username && session.username !== username) ||
         (password && session.password && session.password !== password) ||
-        (token && session.token && session.token !== token)
+        (token && session.token !== token)
       ) {
         session.token = undefined;
         session.tokenExpiresAt = undefined;
         session.responsibleInfo = undefined;
+        session.lastTokenWarningAt = undefined;
       }
       if (username) session.username = username;
       if (token) {

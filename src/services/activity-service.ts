@@ -149,8 +149,14 @@ export class ActivityService {
   private allActivitiesTimestamp = 0;
   private readonly CACHE_TTL = 30 * 1000; // 30 segundos
 
+  public invalidateActivitiesCache(): void {
+    this.allActivitiesCache = null;
+    this.allActivitiesTimestamp = 0;
+  }
+
   /**
    * Obtiene todas las actividades del sistema en memoria con caché rápido (30s).
+   * Usa el endpoint unificado GET /api/v1/Activities para evitar N+1, con fallback si falla.
    */
   public async getAllActivities(
     forceRefresh = false,
@@ -165,8 +171,23 @@ export class ActivityService {
     }
 
     await authManager.getValidToken();
-    const responsibles = await catalogService.getResponsibles();
 
+    try {
+      const response = await apiClient.get<ActivityListDto[]>('/api/v1/Activities');
+      if (Array.isArray(response.data)) {
+        const mapped = response.data.map((act) => ({
+          ...act,
+          responsibleName: act.responsibleName || "Desconocido",
+        }));
+        this.allActivitiesCache = mapped;
+        this.allActivitiesTimestamp = now;
+        return mapped;
+      }
+    } catch (err: any) {
+      logger.warn(`GET /api/v1/Activities falló (${err?.message}), usando fallback por responsable.`);
+    }
+
+    const responsibles = await catalogService.getResponsibles();
     const allActs: (ActivityListDto & { responsibleName?: string })[] = [];
     await Promise.all(
       responsibles.map(async (resp) => {
@@ -391,7 +412,7 @@ export class ActivityService {
    */
   public async createActivity(
     data: CreateActivityDto,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -402,9 +423,9 @@ export class ActivityService {
       data.serviceId = authManager.getDefaultServiceId();
     }
 
-    if (!isDryRun && !data.productId) {
+    if (!data.productId) {
       throw new Error(
-        "No se puede registrar una actividad en producción sin productId. Selecciona un producto para habilitar el seguimiento por etapas.",
+        "No se puede registrar una actividad sin productId. Selecciona un producto para habilitar el seguimiento por etapas.",
       );
     }
 
@@ -469,6 +490,7 @@ export class ActivityService {
       "/api/v1/Activities",
       data,
     );
+    this.invalidateActivitiesCache();
     return response.data;
   }
 
@@ -478,7 +500,7 @@ export class ActivityService {
   public async updateActivity(
     idOrKey: number | string,
     data: UpdateActivityDto,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -500,23 +522,29 @@ export class ActivityService {
     }
 
     await authManager.getValidToken();
-    let payload: any = { ...data };
-    try {
-      const existing = await this.getActivityDetail(id);
-      payload = {
-        ...existing,
-        ...data,
-      };
-    } catch (err: any) {
-      logger.warn(
-        `No se pudo obtener el detalle previo de la actividad ${id}, enviando payload directo:`,
-        err.message,
-      );
-    }
+    const existing = await this.getActivityDetail(id);
+    const payload: Record<string, any> = {
+      description: data.description ?? existing.description,
+      type: data.type ?? existing.type,
+      priority: data.priority ?? existing.priority,
+      projectId: data.projectId ?? existing.projectId,
+      serviceId: data.serviceId ?? existing.serviceId,
+      responsibleId: data.responsibleId ?? existing.responsibleId,
+      productId: data.productId ?? existing.productId,
+      estimatedHours: data.estimatedHours ?? existing.estimatedHours,
+      notes: data.notes ?? existing.notes,
+      estimatedStartDate: data.estimatedStartDate ?? existing.estimatedStartDate,
+      estimatedDeliveryDate: data.estimatedDeliveryDate ?? existing.estimatedDeliveryDate,
+      actualStartDate: data.actualStartDate ?? existing.actualStartDate,
+      actualCompletionDate: data.actualCompletionDate ?? existing.actualCompletionDate,
+      productApplicable: data.productApplicable ?? existing.productApplicable,
+      support: data.support ?? existing.support,
+    };
     const response = await apiClient.put<ActivityDto>(
       `/api/v1/Activities/${id}`,
       payload,
     );
+    this.invalidateActivitiesCache();
     return response.data;
   }
 
@@ -527,7 +555,7 @@ export class ActivityService {
     idOrKey: number | string,
     notes?: string,
     actualCompletionDate?: string,
-    dryRun = false,
+    dryRun?: boolean,
     force = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
@@ -536,12 +564,14 @@ export class ActivityService {
     const nowIso = actualCompletionDate || getCurrentMexicoDateTimeIso();
 
     let detail: ActivityDto | null = null;
-    try {
-      detail = await this.getActivityDetail(id);
-    } catch (e: any) {
-      logger.warn(
-        `No se pudo consultar detalle previo de la actividad ${id}: ${e?.message}`,
-      );
+    if (!isDryRun || !force) {
+      try {
+        detail = await this.getActivityDetail(id);
+      } catch (e: any) {
+        logger.warn(
+          `No se pudo consultar detalle previo de la actividad ${id}: ${e?.message}`,
+        );
+      }
     }
 
     const currentProgress = detail?.progressPercentage ?? 0;
@@ -594,6 +624,7 @@ export class ActivityService {
       `/api/v1/process-stages/activity/${id}/complete`,
       payload,
     );
+    this.invalidateActivitiesCache();
     return response.data;
   }
 
@@ -603,7 +634,7 @@ export class ActivityService {
   public async cancelActivity(
     idOrKey: number | string,
     reason?: string,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     await authManager.getValidToken();
@@ -634,6 +665,7 @@ export class ActivityService {
       `/api/v1/process-stages/activity/${id}/cancel`,
       payload,
     );
+    this.invalidateActivitiesCache();
     return response.data;
   }
 
@@ -642,7 +674,7 @@ export class ActivityService {
    */
   public async reopenActivity(
     idOrKey: number | string,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     await authManager.getValidToken();
@@ -668,6 +700,7 @@ export class ActivityService {
       `/api/v1/process-stages/activity/${id}/reopen`,
       {},
     );
+    this.invalidateActivitiesCache();
     return response.data;
   }
 
@@ -740,7 +773,7 @@ export class ActivityService {
     stageId: number,
     assignedToId?: number,
     notes?: string,
-    dryRun = false,
+    dryRun?: boolean,
     forceNewCycle = false,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -799,6 +832,7 @@ export class ActivityService {
         notes,
       },
     );
+    this.invalidateActivitiesCache();
     return {
       ...response.data,
       reusedExistingCycleStage: false,
@@ -826,7 +860,7 @@ export class ActivityService {
       existingCollaboratorIds = [],
       entries,
       autoDistributeProgress = false,
-      dryRun = false,
+      dryRun,
     } = params;
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -1011,7 +1045,7 @@ export class ActivityService {
     activityId: number,
     assignedToId?: number,
     notes?: string,
-    dryRun = false,
+    dryRun?: boolean,
     productId?: number,
     completeOnFinish = false,
     autoDistributeProgress = false,
@@ -1028,11 +1062,13 @@ export class ActivityService {
     let stages: any[] = [];
     let detail: ActivityDto | null = null;
     try {
-      detail = await this.getActivityDetail(activityId);
       if (productId) {
         stages = await this.getProcessStagesByProduct(productId);
-      } else if (detail && detail.productId) {
-        stages = await this.getProcessStagesByProduct(detail.productId);
+      } else if (!isDryRun) {
+        detail = await this.getActivityDetail(activityId);
+        if (detail && detail.productId) {
+          stages = await this.getProcessStagesByProduct(detail.productId);
+        }
       }
     } catch {
       // Ignorar fallo al obtener detalle
@@ -1061,6 +1097,7 @@ export class ActivityService {
 
     const results = [];
     let accumulatedSimulatedProgress = currentProgress;
+    let hasTimeLogError = false;
     const nowMxIso = getCurrentMexicoDateTimeIso();
 
     for (let i = 0; i < stages.length; i++) {
@@ -1105,6 +1142,7 @@ export class ActivityService {
             dryRun,
           );
         } catch (err: any) {
+          hasTimeLogError = true;
           logger.warn(
             `No se pudo registrar tiempo para etapa ${sId}: ${err?.message}`,
           );
@@ -1122,13 +1160,24 @@ export class ActivityService {
     }
 
     if (completeOnFinish) {
+      if (!isDryRun && hasTimeLogError) {
+        return {
+          dryRun: isDryRun,
+          status: "PARTIAL_SUCCESS",
+          activityId,
+          stagesAdvancedCount: results.length,
+          stagesAdvanced: results,
+          finalProgress: accumulatedSimulatedProgress,
+          message: `Se avanzaron ${results.length} etapas, pero falló el registro de horas en al menos una etapa. No se forzó el cierre de la actividad ${activityId}.`,
+        };
+      }
       const closeRes = await this.closeActivity(
         activityId,
         notes ||
           "Conclusión automática de actividad tras avanzar todas las etapas y alcanzar el 100% de avance",
         undefined,
         dryRun,
-        true,
+        isDryRun,
       );
       return {
         dryRun: isDryRun,
@@ -1180,7 +1229,7 @@ export class ActivityService {
     type: string,
     content: string,
     collaboratorId?: number,
-    dryRun = false,
+    dryRun?: boolean,
     createdBy?: string,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -1229,7 +1278,7 @@ export class ActivityService {
   public async addStageCollaborator(
     progressId: number,
     responsibleId?: number,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const effectiveResponsibleId =
@@ -1268,7 +1317,7 @@ export class ActivityService {
   public async removeStageCollaborator(
     progressId: number,
     collaboratorId: number,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -1306,7 +1355,7 @@ export class ActivityService {
    */
   public async deleteActivity(
     idOrKey: number | string,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -1329,6 +1378,7 @@ export class ActivityService {
       `[PRODUCCIÓN REAL] Ejecutando DELETE /api/v1/Activities/${id}...`,
     );
     const response = await apiClient.delete(`/api/v1/Activities/${id}`);
+    this.invalidateActivitiesCache();
     return {
       deleted: true,
       activityId: id,

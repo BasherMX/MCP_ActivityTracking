@@ -138,17 +138,20 @@ reinstalar el `.dxt`/`.mcpb` después de cualquier cambio a `src/`.
 
 ## 10. Seguridad general
 
-Todas las tools de escritura tienen `dryRun: true` por defecto
-("SEGURIDAD: Modo Dry-Run activo por defecto"). El patrón de trabajo seguro es
-siempre: dry-run → validar el payload simulado → repetir con `dryRun: false`
-solo si el dry-run refleja exactamente lo esperado.
+Todas las tools de escritura respetan `DRY_RUN_MODE` del servidor (por defecto `false` = ejecución real). Si el usuario pide simular antes de ejecutar, pasa explícitamente `dryRun: true`.
 
 ## 11. Reporte de fallas técnicas (Issues) y propuestas de mejora (Ideas)
 
-- La API de AppIssues (`POST /api/v1/AppIssues`) exige el campo multipart `Type` (`"Issue"` o `"Idea"`), `Title`, `Description` y `Severity`.
+- La API de AppIssues (`POST /api/v1/AppIssues`) exige el campo multipart `Type` (`"Bug"` o `"Idea"`, aceptando el alias legado `"Issue"` convertido automáticamente a `"Bug"`), `Title`, `Description` y `Severity`.
 - Para proponer nuevas funciones o mejoras institucionales, usa **`track_submit_idea`** (o `track_report_app_issue` con `type: "Idea"`).
-- Para reportar errores técnicos, bugs o problemas operativos, usa **`track_report_app_issue`** (por defecto `type: "Issue"`).
-- Se puede adjuntar opcionalmente una captura de pantalla enviándola en Base64 (`screenshotBase64`) o indicando la ruta a un archivo de imagen en disco (`screenshotPath`).
-- Severidades: `"Low"`, `"Medium"`, `"High"`, `"Critical"`. Si se omite, para `Idea` se asigna automáticamente `"Low"` y para `Issue` se asigna `"Medium"`.
-- Para consultar o filtrar el backlog de fallas e ideas, **`track_get_app_issues`** incluye el filtro `type` (`"Issue"`, `"Idea"` o `"All"`).
+- Para reportar errores técnicos, bugs o problemas operativos, usa **`track_report_app_issue`** (por defecto `type: "Bug"`).
+- Se puede adjuntar opcionalmente una captura de pantalla enviándola en Base64 (`screenshotBase64`) o indicando la ruta a un archivo de imagen en disco (`screenshotPath`, solo en transporte local `stdio`).
+- Severidades: `"Low"`, `"Medium"`, `"High"`, `"Critical"`. Si se omite, para `Idea` se asigna automáticamente `"Low"` y para `Bug` se asigna `"Medium"`.
+- Para consultar o filtrar el backlog de fallas e ideas, **`track_get_app_issues`** incluye el filtro `type` (`"Bug"`, `"Idea"`, `"Issue"` o `"All"`).
+
+## 12. Vigencia y expiración del token
+
+- El servidor calcula automáticamente el tiempo restante del token activo (claim `exp` en JWT).
+- Cuando restan **7 días o menos**, el servidor adjunta periódicamente un aviso en las respuestas MCP para que el asistente informe al usuario cuántos días quedan antes de que caduque.
+- Si el usuario pregunta cuántos días le quedan a su token, consulta `track_get_catalogs({ catalog: "user" })` y responde usando el campo `tokenExpiration`.
 

@@ -66,6 +66,7 @@ const manifest = {
       args: ["${__dirname}/dist/index.js", "--stdio"],
       env: {
         API_BASE_URL: "${user_config.api_base_url}",
+        ACTIVITY_TRACKING_TOKEN: "${user_config.personal_access_token}",
         AUTH_USERNAME: "${user_config.username}",
         AUTH_PASSWORD: "${user_config.password}",
         DRY_RUN_MODE: "${user_config.dry_run_mode}",
@@ -73,17 +74,24 @@ const manifest = {
     },
   },
   user_config: {
+    personal_access_token: {
+      type: "string",
+      title: "Personal Access Token (Recomendado)",
+      description: "Token personal generado en Activity Tracking (Usuario > Tokens de acceso personal).",
+      required: false,
+      sensitive: true,
+    },
     username: {
       type: "string",
-      title: "Institutional Username",
-      description: "Network username used to authenticate against the API.",
-      required: true,
+      title: "Institutional Username (Legado)",
+      description: "Network username used to authenticate against the API if no PAT is provided.",
+      required: false,
     },
     password: {
       type: "string",
-      title: "Institutional Password",
-      description: "Network password used to authenticate against the API.",
-      required: true,
+      title: "Institutional Password (Legado)",
+      description: "Network password used to authenticate against the API if no PAT is provided.",
+      required: false,
       sensitive: true,
     },
     api_base_url: {

@@ -56,9 +56,13 @@ async function runDryRunTests() {
   assert.ok(pastEffective.retroactiveWarning?.includes('Registro retroactivo'));
 
   console.log('\n=== TEST 2: track_create_activity (Inferencia Natural + Dry-Run) ===');
+  const catProducts = await handleToolCall('track_get_catalogs', { catalog: 'products' });
+  const firstProduct = (catProducts.products || []).find((p: any) => p.serviceId) || (catProducts.products || [])[0];
   const resCreate = await handleToolCall('track_create_activity', {
     description: 'Implementación de vista de autenticación y corrección de bug en Comunidad Informática',
     estimatedHours: 3.5,
+    productId: firstProduct?.id || 1,
+    serviceId: firstProduct?.serviceId ?? undefined,
     dryRun: true,
   });
   assert.equal(resCreate.dryRun, true);

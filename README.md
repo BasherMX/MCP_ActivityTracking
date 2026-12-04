@@ -19,7 +19,7 @@ graph TD
     subgraph "Servidor Central Institucional (Podman Container)"
         SSE["Endpoints SSE / Messages<br/>http://10.185.1.2:3333"]
         Middleware["Auth Middleware & Session Isolation<br/>(AsyncLocalStorage)"]
-        Dispatcher["MCP Router & Tool Handler<br/>(34 Tools Activas)"]
+        Dispatcher["MCP Router & Tool Handler<br/>(69 Tools Activas)"]
 
         SSE --> Middleware
         Middleware --> Dispatcher
@@ -111,7 +111,7 @@ podman run -d \
   --name mcp-activity-tracking-server \
   -p 3333:3333 \
   --restart=always \
-  -e DRY_RUN_MODE=true \
+  -e DRY_RUN_MODE=false \
   mcp-activity-tracking:latest
 ```
 
@@ -130,7 +130,7 @@ Respuesta esperada:
   "transport": "sse",
   "activeSessions": 0,
   "uptimeSeconds": 45,
-  "dryRunMode": true,
+  "dryRunMode": false,
   "apiBaseUrl": "http://10.200.1.25:5100"
 }
 ```
@@ -143,7 +143,8 @@ Respuesta esperada:
 # Compilar TypeScript a JavaScript (dist/)
 npm run build
 
-# Prueba de simulación Dry-Run (23 herramientas)
+# Prueba de simulación Dry-Run (69 herramientas) y pruebas unitarias offline
+npm run test:unit
 npm run test:dryrun
 
 # Prueba de integración Stdio JSON-RPC

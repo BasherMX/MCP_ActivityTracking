@@ -13,14 +13,18 @@ export class CatalogService {
   private projectsCache: ProjectDto[] | null = null;
   private servicesCache: ServiceDto[] | null = null;
   private responsiblesCache: ResponsibleDto[] | null = null;
-  private cacheTimestamp: number = 0;
+  private projectsCacheTimestamp: number = 0;
+  private servicesCacheTimestamp: number = 0;
+  private responsiblesCacheTimestamp: number = 0;
   private TTL = 5 * 60 * 1000; // 5 minutos de caché volátil en memoria
 
   public invalidateCache(): void {
     this.projectsCache = null;
     this.servicesCache = null;
     this.responsiblesCache = null;
-    this.cacheTimestamp = 0;
+    this.projectsCacheTimestamp = 0;
+    this.servicesCacheTimestamp = 0;
+    this.responsiblesCacheTimestamp = 0;
   }
 
   /**
@@ -28,7 +32,7 @@ export class CatalogService {
    */
   public async getProjects(forceRefresh = false): Promise<ProjectDto[]> {
     const now = Date.now();
-    if (!forceRefresh && this.projectsCache && now - this.cacheTimestamp < this.TTL) {
+    if (!forceRefresh && this.projectsCache && now - this.projectsCacheTimestamp < this.TTL) {
       return this.projectsCache;
     }
 
@@ -39,7 +43,7 @@ export class CatalogService {
       const response = await apiClient.get<ProjectDto[]>('/api/v1/Projects/active');
       if (response.data && Array.isArray(response.data)) {
         this.projectsCache = response.data;
-        this.cacheTimestamp = now;
+        this.projectsCacheTimestamp = now;
         logger.info(`Se obtuvieron ${response.data.length} proyectos activos dinámicos.`);
         return response.data;
       }
@@ -49,7 +53,7 @@ export class CatalogService {
         const fallbackRes = await apiClient.get<ProjectDto[]>('/api/v1/Projects');
         if (fallbackRes.data && Array.isArray(fallbackRes.data)) {
           this.projectsCache = fallbackRes.data;
-          this.cacheTimestamp = now;
+          this.projectsCacheTimestamp = now;
           return fallbackRes.data;
         }
       } catch (err: any) {
@@ -65,7 +69,7 @@ export class CatalogService {
    */
   public async getServices(forceRefresh = false): Promise<ServiceDto[]> {
     const now = Date.now();
-    if (!forceRefresh && this.servicesCache && now - this.cacheTimestamp < this.TTL) {
+    if (!forceRefresh && this.servicesCache && now - this.servicesCacheTimestamp < this.TTL) {
       return this.servicesCache;
     }
 
@@ -76,6 +80,7 @@ export class CatalogService {
       const response = await apiClient.get<ServiceDto[]>('/api/v1/Services');
       if (response.data && Array.isArray(response.data)) {
         this.servicesCache = response.data;
+        this.servicesCacheTimestamp = now;
         logger.info(`Se obtuvieron ${response.data.length} servicios dinámicos.`);
         return response.data;
       }
@@ -237,7 +242,7 @@ export class CatalogService {
    */
   public async getResponsibles(forceRefresh = false): Promise<ResponsibleDto[]> {
     const now = Date.now();
-    if (!forceRefresh && this.responsiblesCache && now - this.cacheTimestamp < this.TTL) {
+    if (!forceRefresh && this.responsiblesCache && now - this.responsiblesCacheTimestamp < this.TTL) {
       return this.responsiblesCache;
     }
 
@@ -248,6 +253,7 @@ export class CatalogService {
       const response = await apiClient.get<ResponsibleDto[]>('/api/v1/Responsibles/active');
       if (response.data && Array.isArray(response.data)) {
         this.responsiblesCache = response.data;
+        this.responsiblesCacheTimestamp = now;
         logger.info(`Se obtuvieron ${response.data.length} responsables activos.`);
         return response.data;
       }
@@ -256,6 +262,7 @@ export class CatalogService {
         const fallbackRes = await apiClient.get<ResponsibleDto[]>('/api/v1/Responsibles');
         if (fallbackRes.data && Array.isArray(fallbackRes.data)) {
           this.responsiblesCache = fallbackRes.data;
+          this.responsiblesCacheTimestamp = now;
           return fallbackRes.data;
         }
       } catch (err: any) {
@@ -263,18 +270,20 @@ export class CatalogService {
       }
     }
 
-    // Fallback: al menos incluir el usuario autenticado
+    if (this.responsiblesCache && this.responsiblesCache.length > 0) {
+      return this.responsiblesCache;
+    }
+
+    // Fallback sin envenenar responsiblesCache global
     const authUser = authManager.getCachedResponsible();
     if (authUser) {
-      this.responsiblesCache = [authUser];
-    } else {
-      this.responsiblesCache = [{
-        id: authManager.getResponsibleId(),
-        fullName: authManager.getResponsibleName(),
-        active: true,
-      }];
+      return [authUser];
     }
-    return this.responsiblesCache;
+    return [{
+      id: authManager.getResponsibleId(),
+      fullName: authManager.getResponsibleName(),
+      active: true,
+    }];
   }
 
   /**

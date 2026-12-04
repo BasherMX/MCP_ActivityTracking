@@ -54,7 +54,7 @@ export class SspticService {
   public async linkService(
     idServicio: number,
     localServiceId: number,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -83,7 +83,7 @@ export class SspticService {
     idServicio: number,
     localProductId: number,
     claveProductoServicio: string,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -109,7 +109,7 @@ export class SspticService {
   /**
    * Sincroniza un servicio y sus productos desde SSPTIC hacia la base local.
    */
-  public async syncService(idServicio: number, dryRun = false): Promise<any> {
+  public async syncService(idServicio: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {

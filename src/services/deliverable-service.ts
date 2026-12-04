@@ -32,7 +32,7 @@ export class DeliverableService {
    */
   public async createDeliverable(
     data: { name: string; requiresReview?: boolean; productId: number },
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = {
@@ -70,7 +70,7 @@ export class DeliverableService {
   public async updateDeliverable(
     id: number,
     data: { name?: string; requiresReview?: boolean; productId?: number },
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -83,7 +83,7 @@ export class DeliverableService {
     }
 
     await authManager.getValidToken();
-    const existing = await apiClient.get(`/api/v1/Deliverables/${id}`).then((r) => r.data).catch(() => ({}));
+    const existing = await apiClient.get(`/api/v1/Deliverables/${id}`).then((r) => r.data);
     const payload = {
       name: data.name ?? existing.name,
       requiresReview: data.requiresReview ?? existing.requiresReview ?? false,
@@ -96,7 +96,7 @@ export class DeliverableService {
   /**
    * Elimina un entregable por su ID.
    */
-  public async deleteDeliverable(id: number, dryRun = false): Promise<any> {
+  public async deleteDeliverable(id: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {

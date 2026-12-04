@@ -77,7 +77,7 @@ export class WorkItemObservationService {
    */
   public async addWorkItemObservation(
     data: AddWorkItemObservationInput,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 

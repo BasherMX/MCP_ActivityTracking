@@ -162,7 +162,7 @@ export class TimesheetService {
    */
   public async logWorkHours(
     data: Partial<CreateStageWorkEntryDto> & { hoursWorked: number; activityId?: number; stageProgressId?: number },
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     // Validar fecha y horas ANTES de cualquier operación
     if (!data.hoursWorked || data.hoursWorked <= 0) {

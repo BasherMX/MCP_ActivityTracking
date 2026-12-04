@@ -57,7 +57,18 @@ export class SprintService {
   /**
    * Sincroniza dinámicamente los Sprints y Work Items de un proyecto con Azure DevOps / GitLab.
    */
-  public async syncSprintsByProject(projectId = env.DEFAULT_PROJECT_ID): Promise<SprintSyncResultDto> {
+  public async syncSprintsByProject(projectId = env.DEFAULT_PROJECT_ID, dryRun?: boolean): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    if (isDryRun) {
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `POST /api/v1/Sprints/sync/${projectId}`,
+        projectId,
+        message: `Simulación exitosa: sincronización de sprints para proyecto ${projectId}.`,
+      };
+    }
+
     await authManager.getValidToken();
 
     try {
@@ -78,7 +89,18 @@ export class SprintService {
   /**
    * Repara las fechas de sincronización de sprints de un proyecto (POST /api/v1/Sprints/fix-sync-dates/{projectId}).
    */
-  public async fixSprintSyncDates(projectId = env.DEFAULT_PROJECT_ID): Promise<any> {
+  public async fixSprintSyncDates(projectId = env.DEFAULT_PROJECT_ID, dryRun?: boolean): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    if (isDryRun) {
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `POST /api/v1/Sprints/fix-sync-dates/${projectId}`,
+        projectId,
+        message: `Simulación exitosa: reparación de fechas de sincronización para proyecto ${projectId}.`,
+      };
+    }
+
     await authManager.getValidToken();
 
     try {
@@ -98,7 +120,18 @@ export class SprintService {
   /**
    * Sincroniza dinámicamente los Work Items de un Sprint específico desde Azure DevOps.
    */
-  public async syncWorkItemsBySprint(sprintId: number): Promise<WorkItemSyncResultDto> {
+  public async syncWorkItemsBySprint(sprintId: number, dryRun?: boolean): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    if (isDryRun) {
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `POST /api/v1/Sprints/${sprintId}/work-items/sync`,
+        sprintId,
+        message: `Simulación exitosa: sincronización de work items para sprint ${sprintId}.`,
+      };
+    }
+
     await authManager.getValidToken();
 
     try {
@@ -123,14 +156,16 @@ export class SprintService {
     projectId = env.DEFAULT_PROJECT_ID,
     explicitSprintId?: number,
     fixSyncDates = false,
+    dryRun?: boolean,
   ): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     let fixDatesResult: any = null;
     if (fixSyncDates) {
-      fixDatesResult = await this.fixSprintSyncDates(projectId);
+      fixDatesResult = await this.fixSprintSyncDates(projectId, isDryRun);
     }
 
     // 1. Sincronizar Sprints del proyecto
-    const resSprints = await this.syncSprintsByProject(projectId);
+    const resSprints = await this.syncSprintsByProject(projectId, isDryRun);
 
     // 2. Resolver el sprint activo/reciente a sincronizar
     let targetSprintId = explicitSprintId;
@@ -147,7 +182,7 @@ export class SprintService {
 
     let resWorkItems: WorkItemSyncResultDto | null = null;
     if (targetSprintId) {
-      resWorkItems = await this.syncWorkItemsBySprint(targetSprintId);
+      resWorkItems = await this.syncWorkItemsBySprint(targetSprintId, isDryRun);
     }
 
     return {

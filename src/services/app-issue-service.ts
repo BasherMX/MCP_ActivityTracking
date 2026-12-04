@@ -1,3 +1,4 @@
+import FormData from 'form-data';
 import { apiClient } from './api-client.js';
 import { authManager } from './auth-manager.js';
 import { env } from '../config/env.js';
@@ -66,7 +67,7 @@ export class AppIssueService {
    */
   public async reportAppIssue(
     data: CreateAppIssueDto,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -109,14 +110,16 @@ export class AppIssueService {
     if (data.userAgent) formData.append('UserAgent', data.userAgent);
 
     if (data.fileBuffer && data.fileName) {
-      const blobType = data.contentType || data.mimeType || 'application/octet-stream';
-      const blob = new Blob([data.fileBuffer], { type: blobType });
-      formData.append('File', blob, data.fileName);
+      const contentType = data.contentType || data.mimeType || 'application/octet-stream';
+      formData.append('File', data.fileBuffer, {
+        filename: data.fileName,
+        contentType,
+      });
     }
 
     const response = await apiClient.post<AppIssueDto>('/api/v1/AppIssues', formData, {
       headers: {
-        'Content-Type': 'multipart/form-data',
+        ...formData.getHeaders(),
       },
     });
 
@@ -129,7 +132,7 @@ export class AppIssueService {
   public async updateAppIssueStatus(
     id: number,
     data: UpdateAppIssueStatusDto,
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;

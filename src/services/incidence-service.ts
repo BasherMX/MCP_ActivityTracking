@@ -60,7 +60,7 @@ export class IncidenceService {
    */
   public async createIncidencia(
     data: CreateIncidenciaDto,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -95,7 +95,7 @@ export class IncidenceService {
   /**
    * Elimina una incidencia por su ID.
    */
-  public async deleteIncidencia(id: number, dryRun = false): Promise<any> {
+  public async deleteIncidencia(id: number, dryRun?: boolean): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 

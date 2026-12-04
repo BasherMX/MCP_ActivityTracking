@@ -21,7 +21,7 @@ Claude Desktop soporta paquetes autocontenidos **MCPB (Model Context Protocol Bu
    - **Contraseña Institucional:** Ingresa tu contraseña de red (campo protegido/oculto).
    - **URL API Activity Tracking:** Ya viene preconfigurado con `http://10.200.1.25:5100`.
    - **Modo Dry-Run:** `false` (o `true` para simulación).
-5. Haz clic en **Instalar / Guardar**. ¡Listo! Las 23 herramientas quedarán vinculadas de inmediato sin necesidad de editar archivos JSON a mano.
+5. Haz clic en **Instalar / Guardar**. ¡Listo! Las 69 herramientas quedarán vinculadas de inmediato sin necesidad de editar archivos JSON a mano.
 
 ---
 
@@ -83,7 +83,7 @@ Para desarrolladores con el proyecto clonado en su disco local:
 
 1. Al abrir o reiniciar Claude Desktop, observa el cuadro de entrada de mensajes.
 2. En la esquina inferior derecha verás el ícono de **herramientas / martillo** 🔨.
-3. Al hacer clic se mostrarán las **23 herramientas oficiales activas**:
+3. Al hacer clic se mostrarán las **69 herramientas oficiales activas**:
    - `track_get_my_activities`
    - `track_create_activity`
    - `track_update_activity`

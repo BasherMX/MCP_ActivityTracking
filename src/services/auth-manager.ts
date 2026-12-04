@@ -10,6 +10,42 @@ interface CachedAuth {
   responsibleInfo: ResponsibleDto;
 }
 
+export interface TokenExpirationInfo {
+  hasToken: boolean;
+  source: 'session_token' | 'session_login' | 'configured_token' | 'default_login' | 'none';
+  isJwt: boolean;
+  expiresAt: string | null;
+  expiresAtMs: number | null;
+  remainingMs: number | null;
+  remainingDays: number | null;
+  remainingHours: number | null;
+  isExpired: boolean;
+  isExpiringSoon: boolean;
+  warningMessage: string | null;
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const WARNING_INTERVAL_NORMAL_MS = 4 * 60 * 60 * 1000; // 4 horas
+const WARNING_INTERVAL_URGENT_MS = 60 * 60 * 1000; // 1 hora si queda <= 1 día
+
+function decodeJwtPayload(token: string): Record<string, any> | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function extractJwtExpiresAtMs(token: string): number | null {
+  const payload = decodeJwtPayload(token);
+  if (payload && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+    return payload.exp * 1000;
+  }
+  return null;
+}
+
 class AuthManager {
   // Caché global en memoria de tokens válidos indexados por username (minúsculas)
   private userAuthCache = new Map<string, CachedAuth>();
@@ -25,6 +61,7 @@ class AuthManager {
   private defaultToken: string | null = null;
   private defaultTokenExpiresAt: number | null = null;
   private defaultResponsibleInfo: ResponsibleDto | null = null;
+  private defaultLastTokenWarningAt: number = 0;
   private invalidatedTokens = new Set<string>();
 
   /**
@@ -36,44 +73,53 @@ class AuthManager {
     const now = Date.now();
     const minLifeMs = 3 * 60 * 1000; // Al menos 3 minutos de vigencia
 
-    // 1. Contexto de sesión multi-usuario activo
-    if (session?.token) {
-      if (!session.tokenExpiresAt || session.tokenExpiresAt - now > minLifeMs) {
-        await this.ensureResponsibleIdentity(session.token);
-        return session.token;
-      }
-    }
-
-    if (session && session.username) {
-      if (session.token && session.tokenExpiresAt && session.tokenExpiresAt - now > minLifeMs) {
-        await this.ensureResponsibleIdentity(session.token);
-        return session.token;
-      }
-
-      const targetUsername = session.username || env.AUTH_USERNAME;
-      const targetKey = targetUsername.toLowerCase();
-
-      // Verificar si tenemos un token en caché para este usuario
-      const cached = this.userAuthCache.get(targetKey);
-      if (cached && cached.tokenExpiresAt - now > minLifeMs) {
-        session.token = cached.token;
-        session.tokenExpiresAt = cached.tokenExpiresAt;
-        session.responsibleInfo = cached.responsibleInfo;
-        return session.token;
-      }
-
-      // Si no hay token en caché, autenticar con las credenciales de la sesión
-      const password = session.password || (targetUsername === env.AUTH_USERNAME ? env.AUTH_PASSWORD : '');
-      const token = await this.authenticate(targetUsername, password);
-      if (token) {
-        session.token = token;
-        const fresh = this.userAuthCache.get(targetKey);
-        if (fresh) {
-          session.responsibleInfo = fresh.responsibleInfo;
-          session.tokenExpiresAt = fresh.tokenExpiresAt;
+    // 1. Contexto de sesión multi-usuario activo (NUNCA caer al fallback .env del servidor)
+    if (session) {
+      if (session.token) {
+        if (this.invalidatedTokens.has(session.token)) {
+          session.token = undefined;
+          session.tokenExpiresAt = undefined;
+        } else {
+          if (session.tokenExpiresAt === undefined) {
+            const jwtExp = extractJwtExpiresAtMs(session.token);
+            if (jwtExp !== null) {
+              session.tokenExpiresAt = jwtExp;
+            }
+          }
+          if (!session.tokenExpiresAt || session.tokenExpiresAt - now > minLifeMs) {
+            await this.ensureResponsibleIdentity(session.token);
+            return session.token;
+          }
         }
       }
-      return token;
+
+      if (session.username) {
+        const targetUsername = session.username;
+        const targetKey = targetUsername.toLowerCase();
+
+        const cached = this.userAuthCache.get(targetKey);
+        if (cached && !this.invalidatedTokens.has(cached.token) && cached.tokenExpiresAt - now > minLifeMs) {
+          session.token = cached.token;
+          session.tokenExpiresAt = cached.tokenExpiresAt;
+          session.responsibleInfo = cached.responsibleInfo;
+          return session.token;
+        }
+
+        if (session.password) {
+          const token = await this.authenticate(targetUsername, session.password);
+          if (token) {
+            session.token = token;
+            const fresh = this.userAuthCache.get(targetKey);
+            if (fresh) {
+              session.responsibleInfo = fresh.responsibleInfo;
+              session.tokenExpiresAt = fresh.tokenExpiresAt;
+            }
+          }
+          return token;
+        }
+      }
+
+      return null;
     }
 
     // 2. Modo fallback (Stdio / Scripts directos usando .env)
@@ -83,18 +129,31 @@ class AuthManager {
         return null;
       }
       this.defaultToken = configuredToken;
-      this.defaultTokenExpiresAt = null;
+      this.defaultTokenExpiresAt = extractJwtExpiresAtMs(configuredToken);
       await this.ensureResponsibleIdentity(configuredToken);
       return configuredToken;
     }
 
-    if (this.defaultToken && this.defaultTokenExpiresAt && this.defaultTokenExpiresAt - now > minLifeMs) {
+    if (
+      this.defaultToken &&
+      !this.invalidatedTokens.has(this.defaultToken) &&
+      this.defaultTokenExpiresAt &&
+      this.defaultTokenExpiresAt - now > minLifeMs
+    ) {
       return this.defaultToken;
+    }
+
+    if (!env.AUTH_USERNAME) {
+      return null;
     }
 
     const defaultKey = env.AUTH_USERNAME.toLowerCase();
     const cachedDefault = this.userAuthCache.get(defaultKey);
-    if (cachedDefault && cachedDefault.tokenExpiresAt - now > minLifeMs) {
+    if (
+      cachedDefault &&
+      !this.invalidatedTokens.has(cachedDefault.token) &&
+      cachedDefault.tokenExpiresAt - now > minLifeMs
+    ) {
       this.defaultToken = cachedDefault.token;
       this.defaultTokenExpiresAt = cachedDefault.tokenExpiresAt;
       this.defaultResponsibleInfo = cachedDefault.responsibleInfo;
@@ -133,20 +192,15 @@ class AuthManager {
         let jwtUsername: string | undefined;
 
         // Intentar extraer claims si el token es un JWT
-        const parts = token.split('.');
-        if (parts.length === 3) {
-          try {
-            const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-            const rawId = payload.nameid || payload.sub || payload.responsibleId;
-            if (rawId && /^\d+$/.test(String(rawId))) {
-              jwtId = Number(rawId);
-            }
-            const rawUser = payload.unique_name || payload.username || payload.preferred_username;
-            if (typeof rawUser === 'string' && rawUser.trim()) {
-              jwtUsername = rawUser.trim();
-            }
-          } catch {
-            // No es JWT decodificable
+        const payload = decodeJwtPayload(token);
+        if (payload) {
+          const rawId = payload.nameid || payload.sub || payload.responsibleId;
+          if (rawId && /^\d+$/.test(String(rawId))) {
+            jwtId = Number(rawId);
+          }
+          const rawUser = payload.unique_name || payload.username || payload.preferred_username;
+          if (typeof rawUser === 'string' && rawUser.trim()) {
+            jwtUsername = rawUser.trim();
           }
         }
 
@@ -238,19 +292,7 @@ class AuthManager {
 
         if (response.data && response.data.token) {
           const token = response.data.token;
-          let expiresAt = Date.now() + 8 * 60 * 60 * 1000;
-
-          try {
-            const parts = token.split('.');
-            if (parts.length === 3) {
-              const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-              if (payload.exp) {
-                expiresAt = payload.exp * 1000;
-              }
-            }
-          } catch {
-            // Ignorar fallo de decodificación y usar expiración estimada
-          }
+          const expiresAt = extractJwtExpiresAtMs(token) ?? Date.now() + 8 * 60 * 60 * 1000;
 
           const authData: CachedAuth = {
             token,
@@ -323,26 +365,174 @@ class AuthManager {
 
   /**
    * Retorna el token actual para el contexto en ejecución (usado por el interceptor HTTP).
+   * En sesiones HTTP/SSE activas, NUNCA hace fallback al token .env del servidor.
    */
   public getCurrentToken(): string | null {
     const session = getCurrentSession();
-    if (session?.token) {
-      if (this.invalidatedTokens.has(session.token)) {
-        return null;
+    if (session) {
+      if (session.token && !this.invalidatedTokens.has(session.token)) {
+        return session.token;
       }
-      return session.token;
-    }
-    if (session?.username) {
-      const cached = this.userAuthCache.get(session.username.toLowerCase());
-      if (cached && cached.tokenExpiresAt > Date.now()) {
-        return cached.token;
+      if (session.username) {
+        const cached = this.userAuthCache.get(session.username.toLowerCase());
+        if (cached && !this.invalidatedTokens.has(cached.token) && cached.tokenExpiresAt > Date.now()) {
+          return cached.token;
+        }
       }
+      return null;
     }
+
     if (this.defaultToken && !this.invalidatedTokens.has(this.defaultToken)) {
       return this.defaultToken;
     }
     const configuredToken = this.getConfiguredToken();
     return configuredToken && !this.invalidatedTokens.has(configuredToken) ? configuredToken : null;
+  }
+
+  /**
+   * Calcula el tiempo restante de vigencia del token activo (JWT exp o expiración en sesión).
+   */
+  public getTokenExpirationInfo(): TokenExpirationInfo {
+    const session = getCurrentSession();
+    let token: string | null = null;
+    let source: TokenExpirationInfo['source'] = 'none';
+    let storedExpiresAt: number | null = null;
+
+    if (session) {
+      if (session.token && !this.invalidatedTokens.has(session.token)) {
+        token = session.token;
+        source = session.password ? 'session_login' : 'session_token';
+        storedExpiresAt = session.tokenExpiresAt ?? null;
+      } else if (session.username) {
+        const cached = this.userAuthCache.get(session.username.toLowerCase());
+        if (cached && !this.invalidatedTokens.has(cached.token)) {
+          token = cached.token;
+          source = 'session_login';
+          storedExpiresAt = cached.tokenExpiresAt;
+        }
+      }
+    } else {
+      const configuredToken = this.getConfiguredToken();
+      if (configuredToken && !this.invalidatedTokens.has(configuredToken)) {
+        token = configuredToken;
+        source = 'configured_token';
+        storedExpiresAt = this.defaultTokenExpiresAt;
+      } else if (this.defaultToken && !this.invalidatedTokens.has(this.defaultToken)) {
+        token = this.defaultToken;
+        source = 'default_login';
+        storedExpiresAt = this.defaultTokenExpiresAt;
+      }
+    }
+
+    if (!token) {
+      return {
+        hasToken: false,
+        source: 'none',
+        isJwt: false,
+        expiresAt: null,
+        expiresAtMs: null,
+        remainingMs: null,
+        remainingDays: null,
+        remainingHours: null,
+        isExpired: false,
+        isExpiringSoon: false,
+        warningMessage: null,
+      };
+    }
+
+    const jwtPayload = decodeJwtPayload(token);
+    const isJwt = jwtPayload !== null;
+    const jwtExpMs = extractJwtExpiresAtMs(token);
+    const expiresAtMs = jwtExpMs ?? storedExpiresAt ?? null;
+
+    if (expiresAtMs === null) {
+      return {
+        hasToken: true,
+        source,
+        isJwt,
+        expiresAt: null,
+        expiresAtMs: null,
+        remainingMs: null,
+        remainingDays: null,
+        remainingHours: null,
+        isExpired: false,
+        isExpiringSoon: false,
+        warningMessage: null,
+      };
+    }
+
+    const now = Date.now();
+    const remainingMs = expiresAtMs - now;
+    const isExpired = remainingMs <= 0;
+    const isExpiringSoon = remainingMs <= SEVEN_DAYS_MS;
+    const remainingDays = isExpired ? 0 : Number((remainingMs / 86_400_000).toFixed(1));
+    const remainingHours = isExpired ? 0 : Math.max(0, Math.round(remainingMs / 3_600_000));
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+
+    let warningMessage: string | null = null;
+    if (isExpired) {
+      warningMessage =
+        'Tu token de Activity Tracking ha expirado. Genera uno nuevo en Usuario > Tokens de acceso personal.';
+    } else if (isExpiringSoon) {
+      const expiresLocal = new Date(expiresAtMs).toLocaleString('es-MX', {
+        timeZone: 'America/Mexico_City',
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      });
+      if (remainingMs < 24 * 60 * 60 * 1000) {
+        warningMessage = `Te queda menos de 1 día (${remainingHours} h) para que caduque tu token de Activity Tracking (vence el ${expiresLocal}). Renuévalo pronto en Usuario > Tokens de acceso personal.`;
+      } else {
+        const wholeDays = Math.ceil(remainingMs / 86_400_000);
+        warningMessage = `Te quedan ${wholeDays} días para que caduque tu token de Activity Tracking (vence el ${expiresLocal}). Renuévalo pronto en Usuario > Tokens de acceso personal.`;
+      }
+    }
+
+    return {
+      hasToken: true,
+      source,
+      isJwt,
+      expiresAt: expiresAtIso,
+      expiresAtMs,
+      remainingMs,
+      remainingDays,
+      remainingHours,
+      isExpired,
+      isExpiringSoon,
+      warningMessage,
+    };
+  }
+
+  /**
+   * Evalúa si debe emitirse un aviso periódico de expiración de token (~<= 7 días).
+   * Aplica throttling para no saturar todas las respuestas del chat.
+   */
+  public shouldEmitTokenExpirationWarning(): TokenExpirationInfo | null {
+    const info = this.getTokenExpirationInfo();
+    if (!info.hasToken || (!info.isExpiringSoon && !info.isExpired) || !info.warningMessage) {
+      return null;
+    }
+
+    const now = Date.now();
+    const interval =
+      info.isExpired || (info.remainingMs !== null && info.remainingMs <= 24 * 60 * 60 * 1000)
+        ? WARNING_INTERVAL_URGENT_MS
+        : WARNING_INTERVAL_NORMAL_MS;
+
+    const session = getCurrentSession();
+    if (session) {
+      const lastWarn = session.lastTokenWarningAt || 0;
+      if (now - lastWarn < interval) {
+        return null;
+      }
+      session.lastTokenWarningAt = now;
+      return info;
+    }
+
+    if (now - this.defaultLastTokenWarningAt < interval) {
+      return null;
+    }
+    this.defaultLastTokenWarningAt = now;
+    return info;
   }
 
   /**

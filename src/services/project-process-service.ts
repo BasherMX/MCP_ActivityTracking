@@ -41,7 +41,7 @@ export class ProjectProcessService {
 
   public async createProjectProcess(
     data: { projectId: number; productId: number; name: string; description?: string; isActive?: boolean },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = {
@@ -69,7 +69,7 @@ export class ProjectProcessService {
   public async updateProjectProcess(
     processId: number,
     data: { name?: string; description?: string; isActive?: boolean },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -86,7 +86,7 @@ export class ProjectProcessService {
     return response.data;
   }
 
-  public async deleteProjectProcess(processId: number, dryRun = false): Promise<any> {
+  public async deleteProjectProcess(processId: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {
@@ -105,7 +105,7 @@ export class ProjectProcessService {
   public async addStage(
     processId: number,
     data: { parentStageId?: number | null; name: string; description?: string; order?: number | null; isActive?: boolean },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const payload = {
@@ -133,7 +133,7 @@ export class ProjectProcessService {
   public async updateStage(
     stageId: number,
     data: { name?: string; description?: string; order?: number | null; isActive?: boolean },
-    dryRun = false,
+    dryRun?: boolean,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
@@ -150,7 +150,7 @@ export class ProjectProcessService {
     return response.data;
   }
 
-  public async deleteStage(stageId: number, dryRun = false): Promise<any> {
+  public async deleteStage(stageId: number, dryRun?: boolean): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     if (isDryRun) {
       return {

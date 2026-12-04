@@ -12,7 +12,7 @@ export class GitLabService {
     projectId: number,
     workItemId: number,
     repositoryId: number,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const targetEndpoint = `/api/v1/projects/${projectId}/gitlab/work-items/${workItemId}/create-issue`;

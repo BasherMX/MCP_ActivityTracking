@@ -34,7 +34,9 @@ apiClient.interceptors.request.use(
     }
 
     const session = getCurrentSession();
-    const userLabel = session?.username || env.AUTH_USERNAME || 'token-session';
+    const userLabel = session
+      ? session.username || 'token-session'
+      : env.AUTH_USERNAME || 'token-session';
     logger.debug(
       `[HTTP REQ] ${config.method?.toUpperCase()} ${config.baseURL}${config.url} [User: ${userLabel}]`
     );
@@ -53,13 +55,32 @@ apiClient.interceptors.response.use(
     );
     return response;
   },
-  (error) => {
+  async (error) => {
+    const originalRequest = error.config as (typeof error.config & { _retry?: boolean }) | undefined;
     if (error.response) {
       logger.error(
-        `[HTTP RES ERROR] ${error.response.status} ${error.config?.url}:`,
+        `[HTTP RES ERROR] ${error.response.status} ${originalRequest?.url}:`,
         JSON.stringify(error.response.data)
       );
-      if (error.response.status === 401) {
+      if (
+        error.response.status === 401 &&
+        originalRequest &&
+        !originalRequest._retry &&
+        !originalRequest.url?.includes('/Responsibles/authenticate')
+      ) {
+        originalRequest._retry = true;
+        authManager.invalidateToken();
+        try {
+          const freshToken = await authManager.getValidToken();
+          if (freshToken) {
+            originalRequest.headers = originalRequest.headers || {};
+            originalRequest.headers.Authorization = `Bearer ${freshToken}`;
+            return apiClient(originalRequest);
+          }
+        } catch {
+          // Si falla la re-autenticación, propagar el error 401 original
+        }
+      } else if (error.response.status === 401) {
         authManager.invalidateToken();
       }
     } else if (error.request) {

@@ -52,7 +52,7 @@ export class EvidenceService {
   public async deleteActivityEvidence(
     activityIdentifier: number | string,
     evidenceId: number,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const activityId = await activityService.resolveNumericActivityId(activityIdentifier);
@@ -90,7 +90,7 @@ export class EvidenceService {
     activityIdentifier: number | string,
     options: UploadEvidenceOptions | string,
     description?: string,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const targetOptions: UploadEvidenceOptions =
       typeof options === 'string'
@@ -174,7 +174,7 @@ export class EvidenceService {
     activityIdentifier: number | string,
     url: string,
     description?: string,
-    dryRun = false
+    dryRun?: boolean
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const activityId = await activityService.resolveNumericActivityId(activityIdentifier);

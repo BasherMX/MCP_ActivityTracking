@@ -12,11 +12,11 @@ async function main() {
 
     console.log('\n--- Probando consulta real de Work Items del Sprint 1176 ---');
     try {
-      const items = await sprintService.getSprintWorkItems(1176);
-      console.log('Total de work items encontrados:', items.length);
-      if (items.length > 0) {
+      const { workItems } = await sprintService.getSprintWorkItems(1176);
+      console.log('Total de work items encontrados:', workItems.length);
+      if (workItems.length > 0) {
         console.log('Primeros 3 items:');
-        items.slice(0, 3).forEach((item, idx) => {
+        workItems.slice(0, 3).forEach((item, idx) => {
           console.log(`  ${idx + 1}. [ID: ${item.id}] ${item.title} (Asignado: ${item.assignedTo || 'Sin asignar'})`);
         });
       }

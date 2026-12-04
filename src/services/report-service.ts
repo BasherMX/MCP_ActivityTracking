@@ -86,10 +86,10 @@ export class ReportService {
 
       const reportData = response.data;
       const personList = reportData.personCapacities || [];
-      const person = personList.find(p => p.responsibleId === targetResponsibleId) || personList[0];
+      const person = personList.find(p => p.responsibleId === targetResponsibleId) || null;
 
       // Cálculo de cumplimiento y alertas (umbral del 60%)
-      let complianceAlert = 'NORMAL';
+      let complianceAlert = 'SIN REGISTROS PARA EL RESPONSABLE EN EL PERIODO';
       let compliancePercentage = 0;
 
       if (person) {

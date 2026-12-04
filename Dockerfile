@@ -30,7 +30,7 @@ ENV NODE_ENV=production \
     HOST=:: \
     MCP_TRANSPORT=sse \
     API_BASE_URL=http://10.200.1.25:5100 \
-    DRY_RUN_MODE=true
+    DRY_RUN_MODE=false
 
 # Copiar manifiesto y dependencias de producción
 COPY package*.json ./
