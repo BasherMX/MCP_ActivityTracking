@@ -8,7 +8,7 @@ import { logger } from '../utils/logger.js';
 export class SprintService {
   /**
    * Consulta los work items asociados a un sprint en tiempo real.
-   * Si no se especifica sprintId, resuelve DINÁMICAMENTE el último sprint del proyecto.
+   * Si no se especifica sprintId, resuelve DINÁMICAMENTE el último sprint activo del proyecto.
    * Operación 100% de LECTURA segura.
    */
   public async getSprintWorkItems(
@@ -21,7 +21,6 @@ export class SprintService {
     let targetSprintId = sprintId;
     let sprintInfo: any = null;
 
-    // Si no enviaron sprintId específico, resolver dinámicamente el último sprint del proyecto
     if (!targetSprintId || targetSprintId === 0) {
       sprintInfo = await catalogService.getLatestSprintForProject(projectId);
       if (sprintInfo) {
@@ -62,12 +61,36 @@ export class SprintService {
     await authManager.getValidToken();
 
     try {
-      logger.info(`Sincronizando sprints para el proyecto ${projectId} dinámicamente...`);
-      const response = await apiClient.post<SprintSyncResultDto>(`/api/v1/Sprints/sync/${projectId}`);
+      logger.info(`Sincronizando sprints para el proyecto ${projectId} dinámicamente (timeout 60s)...`);
+      const response = await apiClient.post<SprintSyncResultDto>(
+        `/api/v1/Sprints/sync/${projectId}`,
+        {},
+        { timeout: 60000 },
+      );
       logger.info(`Sincronización de sprints completada:`, JSON.stringify(response.data));
       return response.data;
     } catch (error: any) {
       logger.error(`Error al sincronizar sprints del proyecto ${projectId}:`, error?.response?.data || error?.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Repara las fechas de sincronización de sprints de un proyecto (POST /api/v1/Sprints/fix-sync-dates/{projectId}).
+   */
+  public async fixSprintSyncDates(projectId = env.DEFAULT_PROJECT_ID): Promise<any> {
+    await authManager.getValidToken();
+
+    try {
+      logger.info(`Reparando fechas de sincronización de sprints para proyecto ${projectId}...`);
+      const response = await apiClient.post(
+        `/api/v1/Sprints/fix-sync-dates/${projectId}`,
+        {},
+        { timeout: 60000 },
+      );
+      return response.data;
+    } catch (error: any) {
+      logger.error(`Error al reparar fechas de sincronización del proyecto ${projectId}:`, error?.response?.data || error?.message);
       throw error;
     }
   }
@@ -79,8 +102,12 @@ export class SprintService {
     await authManager.getValidToken();
 
     try {
-      logger.info(`Sincronizando work items del Sprint ${sprintId}...`);
-      const response = await apiClient.post<WorkItemSyncResultDto>(`/api/v1/Sprints/${sprintId}/work-items/sync`);
+      logger.info(`Sincronizando work items del Sprint ${sprintId} (timeout 60s)...`);
+      const response = await apiClient.post<WorkItemSyncResultDto>(
+        `/api/v1/Sprints/${sprintId}/work-items/sync`,
+        {},
+        { timeout: 60000 },
+      );
       logger.info(`Sincronización de work items completada:`, JSON.stringify(response.data));
       return response.data;
     } catch (error: any) {
@@ -90,19 +117,32 @@ export class SprintService {
   }
 
   /**
-   * Ejecuta la sincronización completa y dinámica del último sprint de un proyecto.
+   * Ejecuta la sincronización completa y dinámica del sprint activo/reciente de un proyecto.
    */
-  public async syncLatestSprintForProject(projectId = env.DEFAULT_PROJECT_ID, explicitSprintId?: number): Promise<any> {
+  public async syncLatestSprintForProject(
+    projectId = env.DEFAULT_PROJECT_ID,
+    explicitSprintId?: number,
+    fixSyncDates = false,
+  ): Promise<any> {
+    let fixDatesResult: any = null;
+    if (fixSyncDates) {
+      fixDatesResult = await this.fixSprintSyncDates(projectId);
+    }
+
     // 1. Sincronizar Sprints del proyecto
     const resSprints = await this.syncSprintsByProject(projectId);
 
-    // 2. Resolver el ID del sprint a sincronizar
+    // 2. Resolver el sprint activo/reciente a sincronizar
     let targetSprintId = explicitSprintId;
+    let selectedSprint: any = null;
     if (!targetSprintId) {
-      const latest = await catalogService.getLatestSprintForProject(projectId);
-      if (latest) {
-        targetSprintId = latest.id;
+      selectedSprint = await catalogService.getLatestSprintForProject(projectId);
+      if (selectedSprint) {
+        targetSprintId = selectedSprint.id;
       }
+    } else {
+      const allSprints = await catalogService.getSprints(projectId);
+      selectedSprint = allSprints.find((s) => s.id === targetSprintId) || { id: targetSprintId };
     }
 
     let resWorkItems: WorkItemSyncResultDto | null = null;
@@ -113,9 +153,19 @@ export class SprintService {
     return {
       projectId,
       sprintId: targetSprintId,
+      selectedSprint: selectedSprint
+        ? {
+            id: selectedSprint.id,
+            name: selectedSprint.name,
+            status: selectedSprint.status,
+            startDate: selectedSprint.startDate,
+            endDate: selectedSprint.endDate,
+          }
+        : null,
+      ...(fixDatesResult ? { fixSyncDates: fixDatesResult } : {}),
       sprintsSync: resSprints,
       workItemsSync: resWorkItems,
-      message: `Sincronización dinámica completada exitosamente.`,
+      message: `Sincronización dinámica completada exitosamente para sprint ${selectedSprint?.name || targetSprintId || 'N/A'}.`,
     };
   }
 }

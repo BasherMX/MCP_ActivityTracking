@@ -9,9 +9,18 @@ import {
   AppIssueFilterParams,
 } from '../types/app-issue.types.js';
 
+function normalizeAppIssueType(type?: string | null): string | undefined {
+  if (!type) return undefined;
+  const trimmed = type.trim();
+  if (/^issue$/i.test(trimmed)) return 'Bug';
+  if (/^bug$/i.test(trimmed)) return 'Bug';
+  if (/^idea$/i.test(trimmed)) return 'Idea';
+  return trimmed;
+}
+
 export class AppIssueService {
   /**
-   * Consulta la lista de fallas técnicas (Issue) o propuestas de mejora (Idea) de la aplicación.
+   * Consulta la lista de fallas técnicas (Bug) o propuestas de mejora (Idea) de la aplicación.
    */
   public async getAppIssues(params?: AppIssueFilterParams): Promise<AppIssueDto[]> {
     await authManager.getValidToken();
@@ -22,7 +31,8 @@ export class AppIssueService {
       if (params?.status) queryParams.status = params.status;
       if (params?.severity) queryParams.severity = params.severity;
       if (params?.reportedById) queryParams.reportedById = params.reportedById;
-      if (params?.type && params.type !== 'All') queryParams.type = params.type;
+      const normalizedType = normalizeAppIssueType(params?.type);
+      if (normalizedType && normalizedType !== 'All') queryParams.type = normalizedType;
 
       const response = await apiClient.get<AppIssueDto[]>('/api/v1/AppIssues', {
         params: queryParams,
@@ -51,18 +61,18 @@ export class AppIssueService {
   }
 
   /**
-   * Reporta un nuevo error/bug ('Issue') o una propuesta de mejora ('Idea') en el sistema.
-   * SEGURIDAD: Interceptado en modo Dry-Run por defecto.
+   * Reporta un nuevo error/bug ('Bug') o una propuesta de mejora ('Idea') en el sistema.
+   * Normaliza automáticamente el alias legado 'Issue' a 'Bug' para cumplir con la API.
    */
   public async reportAppIssue(
     data: CreateAppIssueDto,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const currentResponsibleId = authManager.getResponsibleId();
     const currentResponsibleName = authManager.getResponsibleName();
-    const effectiveType = data.type || 'Issue';
+    const effectiveType = normalizeAppIssueType(data.type) || 'Bug';
     const effectiveSeverity = data.severity || (effectiveType === 'Idea' ? 'Low' : 'Medium');
 
     if (isDryRun) {
@@ -119,7 +129,7 @@ export class AppIssueService {
   public async updateAppIssueStatus(
     id: number,
     data: UpdateAppIssueStatusDto,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;

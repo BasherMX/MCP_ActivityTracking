@@ -1,11 +1,72 @@
 import { apiClient } from './api-client.js';
 import { authManager } from './auth-manager.js';
 import { env } from '../config/env.js';
-import { CreateStageWorkEntryDto, ResponsibleDto } from '../types/openapi.js';
+import {
+  ActivityStageProgressDto,
+  CreateStageWorkEntryDto,
+  ResponsibleDto,
+  StageWorkEntryDto,
+} from '../types/openapi.js';
 import { startOfWeek, endOfWeek, startOfMonth, endOfMonth, format } from 'date-fns';
 import { logger } from '../utils/logger.js';
+import {
+  getCurrentMexicoDate,
+  resolveEffectiveWorkDate,
+} from '../utils/date-utils.js';
 
 export class TimesheetService {
+  /**
+   * Consulta las mini-actividades (StageWorkEntries) registradas en un stageProgressId específico (100% LECTURA).
+   */
+  public async getStageWorkEntries(stageProgressId: number): Promise<StageWorkEntryDto[]> {
+    await authManager.getValidToken();
+    try {
+      logger.info(`Consultando mini-actividades del stageProgressId ${stageProgressId}...`);
+      const response = await apiClient.get<StageWorkEntryDto[]>(
+        `/api/v1/stage-work-entries/by-progress/${stageProgressId}`,
+      );
+      return response.data || [];
+    } catch (error: any) {
+      logger.error(
+        `Error al consultar stage-work-entries de progress ${stageProgressId}:`,
+        error?.response?.data || error?.message,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Resuelve el stageProgressId activo (o último del ciclo vigente) para una actividad.
+   */
+  public async resolveStageProgressId(
+    activityId?: number,
+    explicitStageProgressId?: number,
+  ): Promise<number | undefined> {
+    if (explicitStageProgressId && explicitStageProgressId > 0) {
+      return explicitStageProgressId;
+    }
+    if (!activityId) {
+      return undefined;
+    }
+
+    await authManager.getValidToken();
+    try {
+      const historyRes = await apiClient.get<ActivityStageProgressDto[]>(
+        `/api/v1/process-stages/activity/${activityId}/history`,
+      );
+      const history = historyRes.data || [];
+      if (history.length === 0) return undefined;
+
+      const maxCycle = Math.max(...history.map((h) => h.iterationNumber || 1));
+      const inCurrentCycle = history.filter((h) => (h.iterationNumber || 1) === maxCycle);
+      const activeStage = inCurrentCycle.find((h) => h.isActive) || inCurrentCycle[inCurrentCycle.length - 1];
+      return activeStage?.id;
+    } catch (error: any) {
+      logger.warn(`No se pudo resolver stageProgressId para actividad ${activityId}: ${error?.message}`);
+      return undefined;
+    }
+  }
+
   /**
    * Consulta las horas acumuladas por un responsable en un rango de fechas (100% LECTURA).
    */
@@ -41,14 +102,15 @@ export class TimesheetService {
     await authManager.getValidToken();
     const targetResponsibleId = responsibleId || authManager.getResponsibleId();
 
-
-    const now = new Date();
+    const todayMx = getCurrentMexicoDate();
+    const [y, m, d] = todayMx.split('-').map(Number);
+    const now = new Date(y, m - 1, d);
     let fromIso = '';
     let toIso = '';
 
     if (period === 'today') {
-      fromIso = format(now, 'yyyy-MM-dd');
-      toIso = format(now, 'yyyy-MM-dd');
+      fromIso = todayMx;
+      toIso = todayMx;
     } else if (period === 'current_week') {
       fromIso = format(startOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
       toIso = format(endOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
@@ -56,8 +118,8 @@ export class TimesheetService {
       fromIso = format(startOfMonth(now), 'yyyy-MM-dd');
       toIso = format(endOfMonth(now), 'yyyy-MM-dd');
     } else {
-      fromIso = startDate ? format(new Date(startDate), 'yyyy-MM-dd') : format(startOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
-      toIso = endDate ? format(new Date(endDate), 'yyyy-MM-dd') : format(endOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+      fromIso = startDate ? startDate.substring(0, 10) : format(startOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+      toIso = endDate ? endDate.substring(0, 10) : format(endOfWeek(now, { weekStartsOn: 1 }), 'yyyy-MM-dd');
     }
 
     // 1. Consultar horas laboradas en el periodo
@@ -85,6 +147,7 @@ export class TimesheetService {
       period,
       from: fromIso,
       to: toIso,
+      serverCurrentDate: todayMx,
       hoursWorkedInPeriod,
       targetCapacity: target,
       monthlyCapacityTotal: monthlyCapacity,
@@ -95,13 +158,23 @@ export class TimesheetService {
   }
 
   /**
-   * Registra horas de trabajo en una etapa de actividad.
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
+   * Registra horas de trabajo (mini-actividad) en una etapa de actividad.
    */
   public async logWorkHours(
-    data: CreateStageWorkEntryDto & { activityId?: number; stageProgressId?: number },
-    dryRun = true
+    data: Partial<CreateStageWorkEntryDto> & { hoursWorked: number; activityId?: number; stageProgressId?: number },
+    dryRun = false
   ): Promise<any> {
+    // Validar fecha y horas ANTES de cualquier operación
+    if (!data.hoursWorked || data.hoursWorked <= 0) {
+      throw new Error('hoursWorked debe ser mayor a 0.');
+    }
+    const effectiveProgressDelta = data.progressDelta ?? 0;
+    if (effectiveProgressDelta < -100 || effectiveProgressDelta > 100) {
+      throw new Error('progressDelta debe estar entre -100 y 100.');
+    }
+
+    const effectiveDate = resolveEffectiveWorkDate(data.workDate);
+
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const activeRespId = data.responsibleId || authManager.getResponsibleId();
@@ -114,30 +187,40 @@ export class TimesheetService {
         targetEndpoint: `/api/v1/stage-work-entries/by-progress/${data.stageProgressId || 'AUTO_RESOLVED'}`,
         simulatedEntry: {
           hoursWorked: data.hoursWorked,
-          workDate: data.workDate,
+          workDate: effectiveDate.workDate,
           notes: data.notes,
-          progressDelta: data.progressDelta,
+          progressDelta: effectiveProgressDelta,
           responsibleId: activeRespId,
           activityId: data.activityId,
         },
-        message: `Simulación exitosa: ${data.hoursWorked} horas preparadas para registro. Base de datos productiva intacta.`,
+        retroactiveDays: effectiveDate.retroactiveDays,
+        ...(effectiveDate.retroactiveWarning ? { retroactiveWarning: effectiveDate.retroactiveWarning } : {}),
+        message: `Simulación exitosa: ${data.hoursWorked} horas preparadas para registro (${effectiveDate.dateOnly}). Base de datos productiva intacta.`,
       };
     }
 
-    await authManager.getValidToken();
-    const stageId = data.stageProgressId;
+    const stageId = await this.resolveStageProgressId(data.activityId, data.stageProgressId);
     if (!stageId) {
-      throw new Error('stageProgressId es requerido para el registro en modo real.');
+      throw new Error(
+        'No se encontró un stageProgressId activo para esta actividad. Avance primero a una etapa con track_advance_process_stage o especifique stageProgressId.',
+      );
     }
 
     const response = await apiClient.post(`/api/v1/stage-work-entries/by-progress/${stageId}`, {
       responsibleId: activeRespId,
-      workDate: data.workDate,
+      workDate: effectiveDate.workDate,
       hoursWorked: data.hoursWorked,
       notes: data.notes,
-      progressDelta: data.progressDelta,
+      progressDelta: effectiveProgressDelta,
     });
-    return response.data;
+
+    return {
+      ...response.data,
+      resolvedStageProgressId: stageId,
+      effectiveWorkDate: effectiveDate.workDate,
+      retroactiveDays: effectiveDate.retroactiveDays,
+      ...(effectiveDate.retroactiveWarning ? { retroactiveWarning: effectiveDate.retroactiveWarning } : {}),
+    };
   }
 }
 

@@ -14,16 +14,29 @@ import {
 import { catalogService } from "./catalog-service.js";
 import { timesheetService } from "./timesheet-service.js";
 import { logger } from "../utils/logger.js";
+import {
+  getCurrentMexicoDateTimeIso,
+  resolveEffectiveWorkDate,
+} from "../utils/date-utils.js";
+import { normalizeName } from "../utils/person-resolver.js";
+
+export interface StageWorkEntryInput {
+  notes?: string;
+  hoursWorked: number;
+  progressDelta?: number;
+  workDate?: string;
+  responsibleId: number;
+}
 
 export class ActivityService {
   /**
-   * Consulta las actividades asignadas a un responsable (100% LECTURA).
+   * Consulta las actividades asignadas a un responsable o donde participa como colaborador de etapa (100% LECTURA).
    */
   public async getMyActivities(
     responsibleId?: number,
     statusFilter?: string,
     projectIdFilter?: number,
-  ): Promise<ActivityListDto[]> {
+  ): Promise<any[]> {
     await authManager.getValidToken();
     const targetResponsibleId = responsibleId || authManager.getResponsibleId();
 
@@ -31,9 +44,12 @@ export class ActivityService {
       logger.info(
         `Consultando actividades asignadas al responsable ${targetResponsibleId}...`,
       );
-      const response = await apiClient.get<ActivityListDto[]>(
-        `/api/v1/Activities/by-responsible/${targetResponsibleId}`,
-      );
+      const [response, responsibles] = await Promise.all([
+        apiClient.get<ActivityListDto[]>(
+          `/api/v1/Activities/by-responsible/${targetResponsibleId}`,
+        ),
+        catalogService.getResponsibles(),
+      ]);
       let activities = response.data || [];
 
       if (statusFilter && statusFilter !== "All") {
@@ -54,8 +70,70 @@ export class ActivityService {
         }
       }
 
-      logger.info(`Se recuperaron ${activities.length} actividades.`);
-      return activities;
+      const targetRespObj = responsibles.find(
+        (r) => r.id === targetResponsibleId,
+      );
+      const targetName =
+        targetRespObj?.fullName ||
+        (targetResponsibleId === authManager.getResponsibleId()
+          ? authManager.getResponsibleName()
+          : "");
+      const normTargetName = targetName ? normalizeName(targetName) : "";
+
+      const verifiedActivities = await Promise.all(
+        activities.map(async (act) => {
+          const rawRespId = (act as any).responsibleId;
+          const isMainById =
+            typeof rawRespId === "number" && rawRespId === targetResponsibleId;
+          const isMainByName =
+            normTargetName !== "" &&
+            act.responsibleName &&
+            normalizeName(act.responsibleName) === normTargetName;
+
+          if (isMainById || isMainByName) {
+            return {
+              ...act,
+              roleInActivity: "responsible" as const,
+            };
+          }
+
+          // Verificar si el usuario participa como colaborador o asignado en alguna etapa
+          const history = await this.getProcessStageHistory(act.id);
+          const collabStages = history.filter(
+            (stage) =>
+              stage.assignedToId === targetResponsibleId ||
+              (Array.isArray(stage.collaborators) &&
+                stage.collaborators.some(
+                  (c: any) => c.responsibleId === targetResponsibleId,
+                )),
+          );
+
+          if (collabStages.length === 0) {
+            return null;
+          }
+
+          return {
+            ...act,
+            roleInActivity: "collaborator" as const,
+            collaborationStages: collabStages.map((s) => ({
+              stageProgressId: s.id,
+              stageId: s.stageId,
+              stageName: s.stageName,
+              iterationNumber: s.iterationNumber,
+              actualHours: s.actualHours,
+              isActive: s.isActive,
+            })),
+          };
+        }),
+      );
+
+      const filtered = verifiedActivities.filter(
+        (a): a is NonNullable<typeof a> => a !== null,
+      );
+      logger.info(
+        `Se recuperaron ${filtered.length} actividades verificadas (de ${activities.length} devueltas por la API).`,
+      );
+      return filtered;
     } catch (error: any) {
       logger.error(
         "Error al consultar actividades por responsable:",
@@ -65,16 +143,24 @@ export class ActivityService {
     }
   }
 
-  private allActivitiesCache: (ActivityListDto & { responsibleName?: string })[] | null = null;
+  private allActivitiesCache:
+    | (ActivityListDto & { responsibleName?: string })[]
+    | null = null;
   private allActivitiesTimestamp = 0;
   private readonly CACHE_TTL = 30 * 1000; // 30 segundos
 
   /**
    * Obtiene todas las actividades del sistema en memoria con caché rápido (30s).
    */
-  public async getAllActivities(forceRefresh = false): Promise<(ActivityListDto & { responsibleName?: string })[]> {
+  public async getAllActivities(
+    forceRefresh = false,
+  ): Promise<(ActivityListDto & { responsibleName?: string })[]> {
     const now = Date.now();
-    if (!forceRefresh && this.allActivitiesCache && now - this.allActivitiesTimestamp < this.CACHE_TTL) {
+    if (
+      !forceRefresh &&
+      this.allActivitiesCache &&
+      now - this.allActivitiesTimestamp < this.CACHE_TTL
+    ) {
       return this.allActivitiesCache;
     }
 
@@ -85,16 +171,19 @@ export class ActivityService {
     await Promise.all(
       responsibles.map(async (resp) => {
         try {
-          const res = await apiClient.get<ActivityListDto[]>(`/api/v1/Activities/by-responsible/${resp.id}`);
+          const res = await apiClient.get<ActivityListDto[]>(
+            `/api/v1/Activities/by-responsible/${resp.id}`,
+          );
           const acts = res.data || [];
           for (const act of acts) {
             allActs.push({
               ...act,
-              responsibleName: resp.fullName || act.responsibleName || 'Desconocido',
+              responsibleName:
+                resp.fullName || act.responsibleName || "Desconocido",
             });
           }
         } catch {}
-      })
+      }),
     );
 
     this.allActivitiesCache = allActs;
@@ -116,21 +205,22 @@ export class ActivityService {
       return parseInt(rawStr, 10);
     }
 
-    // Extraer clave de actividad (ej. de "actividad G114" o "G-114" o "CI095" -> "G114", "CI095")
     const keyMatch = rawStr.match(/\b([A-Za-z]{1,5}[-_]?\d{1,5})\b/);
     const targetKey = keyMatch ? keyMatch[1] : rawStr;
     const cleanKey = targetKey.toUpperCase().replace(/[-_]/g, "");
 
     const allActivities = await this.getAllActivities();
 
-    // 1. Coincidencia exacta por clave de actividad
     const exactMatch = allActivities.find((a) => {
-      const actKeyClean = a.activityId?.toUpperCase().replace(/[-_]/g, "") || "";
-      return actKeyClean === cleanKey || a.activityId?.toUpperCase() === targetKey.toUpperCase();
+      const actKeyClean =
+        a.activityId?.toUpperCase().replace(/[-_]/g, "") || "";
+      return (
+        actKeyClean === cleanKey ||
+        a.activityId?.toUpperCase() === targetKey.toUpperCase()
+      );
     });
     if (exactMatch) return exactMatch.id;
 
-    // 2. Coincidencia por ID numérico en texto
     const numMatch = rawStr.match(/\b(\d{3,6})\b/);
     if (numMatch) {
       const targetId = parseInt(numMatch[1], 10);
@@ -138,9 +228,9 @@ export class ActivityService {
       if (byId) return byId.id;
     }
 
-    // 3. Coincidencia parcial si contiene el número de clave (ej. "114")
     const partialMatch = allActivities.find((a) => {
-      const actKeyClean = a.activityId?.toUpperCase().replace(/[-_]/g, "") || "";
+      const actKeyClean =
+        a.activityId?.toUpperCase().replace(/[-_]/g, "") || "";
       return actKeyClean.includes(cleanKey) || cleanKey.includes(actKeyClean);
     });
     if (partialMatch) return partialMatch.id;
@@ -163,27 +253,48 @@ export class ActivityService {
 
     const rawQuery = (query || "").trim().toLowerCase();
     const keyMatch = (query || "").match(/\b([A-Za-z]{1,5}[-_]?\d{1,5})\b/i);
-    const candidateKey = keyMatch ? keyMatch[1].toUpperCase().replace(/[-_]/g, "") : null;
+    const candidateKey = keyMatch
+      ? keyMatch[1].toUpperCase().replace(/[-_]/g, "")
+      : null;
     const numMatch = (query || "").match(/\b(\d{2,6})\b/);
     const candidateNum = numMatch ? numMatch[1] : null;
 
-    // Palabras clave ignorando conectores
-    const stopWords = new Set(["la", "el", "los", "las", "un", "una", "de", "del", "en", "para", "por", "esta", "este", "actividad", "tarea"]);
+    const stopWords = new Set([
+      "la",
+      "el",
+      "los",
+      "las",
+      "un",
+      "una",
+      "de",
+      "del",
+      "en",
+      "para",
+      "por",
+      "esta",
+      "este",
+      "actividad",
+      "tarea",
+    ]);
     const queryTokens = rawQuery
       .split(/[\s,.-]+/)
       .filter((w) => w.length > 0 && !stopWords.has(w));
 
-    const qResp = responsibleName ? responsibleName.toLowerCase().trim() : null;
+    const qResp = responsibleName ? normalizeName(responsibleName) : null;
 
     const scored: { act: any; score: number }[] = [];
 
     for (const act of allActivities) {
-      if (statusFilter && statusFilter !== "All" && act.status?.toLowerCase() !== statusFilter.toLowerCase()) {
+      if (
+        statusFilter &&
+        statusFilter !== "All" &&
+        act.status?.toLowerCase() !== statusFilter.toLowerCase()
+      ) {
         continue;
       }
 
       if (qResp) {
-        const respText = (act.responsibleName || "").toLowerCase();
+        const respText = normalizeName(act.responsibleName || "");
         if (!respText.includes(qResp)) continue;
       }
 
@@ -192,7 +303,9 @@ export class ActivityService {
         continue;
       }
 
-      const actKey = act.activityId ? act.activityId.toUpperCase().replace(/[-_]/g, "") : "";
+      const actKey = act.activityId
+        ? act.activityId.toUpperCase().replace(/[-_]/g, "")
+        : "";
       const actKeyRaw = (act.activityId || "").toLowerCase();
       const desc = (act.description || "").toLowerCase();
       const proj = (act.projectName || "").toLowerCase();
@@ -200,21 +313,18 @@ export class ActivityService {
 
       let score = 0;
 
-      // Coincidencia exacta de clave (máxima relevancia)
       if (candidateKey && actKey === candidateKey) {
         score += 100;
       } else if (candidateKey && actKey.includes(candidateKey)) {
         score += 50;
       }
 
-      // Coincidencia de ID numérico
       if (candidateNum && idStr === candidateNum) {
         score += 80;
       } else if (candidateNum && actKeyRaw.includes(candidateNum)) {
         score += 60;
       }
 
-      // Coincidencia de tokens
       for (const token of queryTokens) {
         if (actKeyRaw.includes(token)) score += 40;
         if (desc.includes(token)) score += 20;
@@ -226,9 +336,7 @@ export class ActivityService {
       }
     }
 
-    // Ordenar de mayor a menor relevancia
     scored.sort((a, b) => b.score - a.score);
-
     return scored.slice(0, limit).map((s) => s.act);
   }
 
@@ -280,16 +388,13 @@ export class ActivityService {
 
   /**
    * Registra una nueva actividad.
-   * SEGURIDAD EN PRODUCCIÓN: Si dryRun es true o DRY_RUN_MODE está activo,
-   * intercepta la petición y devuelve un resultado simulado sin escribir en la BD.
    */
   public async createActivity(
     data: CreateActivityDto,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
-    // Autocompletar responsibleId y serviceId dinámicamente si no fueron especificados
     if (!data.responsibleId) {
       data.responsibleId = authManager.getResponsibleId();
     }
@@ -358,7 +463,6 @@ export class ActivityService {
       };
     }
 
-    // Modo real (deshabilitado por defecto para proteger la BD productiva)
     await authManager.getValidToken();
     logger.info(`[PRODUCCIÓN REAL] Ejecutando POST /api/v1/Activities...`);
     const response = await apiClient.post<ActivityDto>(
@@ -370,12 +474,11 @@ export class ActivityService {
 
   /**
    * Actualiza el avance, estado o campos de una actividad (permite actividades de cualquier responsable).
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
   public async updateActivity(
     idOrKey: number | string,
     data: UpdateActivityDto,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
@@ -419,34 +522,33 @@ export class ActivityService {
 
   /**
    * Concluye y cierra formalmente una actividad cerrando su última etapa de proceso.
-   * Invoca el endpoint oficial POST /api/v1/process-stages/activity/{activityId}/complete (v3.12.0+)
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
   public async closeActivity(
     idOrKey: number | string,
     notes?: string,
     actualCompletionDate?: string,
-    dryRun = true,
+    dryRun = false,
     force = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     await authManager.getValidToken();
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
-    const nowIso = actualCompletionDate || new Date().toISOString();
+    const nowIso = actualCompletionDate || getCurrentMexicoDateTimeIso();
 
     let detail: ActivityDto | null = null;
     try {
       detail = await this.getActivityDetail(id);
     } catch (e: any) {
-      logger.warn(`No se pudo consultar detalle previo de la actividad ${id}: ${e?.message}`);
+      logger.warn(
+        `No se pudo consultar detalle previo de la actividad ${id}: ${e?.message}`,
+      );
     }
 
     const currentProgress = detail?.progressPercentage ?? 0;
     const activityKey = detail?.activityId || String(id);
 
-    // REGLA INSTITUCIONAL ESTRICTA: La actividad debe tener 100% de avance para poder cerrarse
     if (detail && currentProgress < 100 && !force) {
-      const blockedMsg = `No es posible cerrar la actividad ${activityKey} ('${detail.description || id}'): su progreso actual es del ${currentProgress}%. Es obligatorio que la actividad esté al 100% de avance para poder cerrarla. Registre tiempo por etapa con 'progressDelta' mediante track_log_work_hours hasta completar el 100%.`;
+      const blockedMsg = `No es posible cerrar la actividad ${activityKey} ('${detail.description || id}'): su progreso actual es del ${currentProgress}%. Es obligatorio que la actividad esté al 100% de avance para poder cerrarla. Registre tiempo por etapa con 'progressDelta' mediante track_log_work_hours o track_advance_process_stage hasta completar el 100%.`;
       logger.warn(`[VALIDACIÓN BLOQUEADA] ${blockedMsg}`);
 
       if (isDryRun) {
@@ -458,7 +560,7 @@ export class ActivityService {
           currentProgress,
           requiredProgress: 100,
           error: blockedMsg,
-          message: `[Validación Bloqueada] La actividad tiene ${currentProgress}% de avance acumulado. Para cerrarla debe alcanzar el 100%. Registre avances en las etapas con track_log_work_hours y progressDelta.`,
+          message: `[Validación Bloqueada] La actividad tiene ${currentProgress}% de avance acumulado. Para cerrarla debe alcanzar el 100%.`,
         };
       }
       throw new Error(blockedMsg);
@@ -485,7 +587,9 @@ export class ActivityService {
       };
     }
 
-    logger.info(`[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/complete...`);
+    logger.info(
+      `[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/complete...`,
+    );
     const response = await apiClient.post(
       `/api/v1/process-stages/activity/${id}/complete`,
       payload,
@@ -495,13 +599,11 @@ export class ActivityService {
 
   /**
    * Cancela una actividad activa cerrando su etapa sin marcarla como completada.
-   * Invoca POST /api/v1/process-stages/activity/{activityId}/cancel (v3.13.0+)
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
   public async cancelActivity(
     idOrKey: number | string,
     reason?: string,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     await authManager.getValidToken();
@@ -525,7 +627,9 @@ export class ActivityService {
       };
     }
 
-    logger.info(`[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/cancel...`);
+    logger.info(
+      `[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/cancel...`,
+    );
     const response = await apiClient.post(
       `/api/v1/process-stages/activity/${id}/cancel`,
       payload,
@@ -535,12 +639,10 @@ export class ActivityService {
 
   /**
    * Reabre una actividad previamente completada o cancelada, reactivando su última etapa.
-   * Invoca POST /api/v1/process-stages/activity/{activityId}/reopen (v3.13.0+)
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
   public async reopenActivity(
     idOrKey: number | string,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     await authManager.getValidToken();
@@ -559,7 +661,9 @@ export class ActivityService {
       };
     }
 
-    logger.info(`[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/reopen...`);
+    logger.info(
+      `[PRODUCCIÓN REAL] Ejecutando POST /api/v1/process-stages/activity/${id}/reopen...`,
+    );
     const response = await apiClient.post(
       `/api/v1/process-stages/activity/${id}/reopen`,
       {},
@@ -569,7 +673,6 @@ export class ActivityService {
 
   /**
    * Obtiene la etapa del proceso actualmente activa para una actividad (100% LECTURA).
-   * Invoca GET /api/v1/process-stages/activity/{activityId}/current (v3.12+)
    */
   public async getCurrentProcessStage(
     idOrKey: number | string,
@@ -609,10 +712,12 @@ export class ActivityService {
   /**
    * Consulta el historial de etapas recorridas por una actividad.
    */
-  public async getProcessStageHistory(activityId: number): Promise<any[]> {
+  public async getProcessStageHistory(
+    activityId: number,
+  ): Promise<ActivityStageProgressDto[]> {
     await authManager.getValidToken();
     try {
-      const response = await apiClient.get(
+      const response = await apiClient.get<ActivityStageProgressDto[]>(
         `/api/v1/process-stages/activity/${activityId}/history`,
       );
       return response.data || [];
@@ -626,18 +731,43 @@ export class ActivityService {
   }
 
   /**
-   * Avanza una actividad a una nueva etapa del proceso.
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
+   * Avanza una actividad a una etapa del proceso.
+   * Si la etapa ya existe en el ciclo actual y forceNewCycle es false, reutiliza su stageProgressId
+   * para permitir registrar múltiples mini-actividades sin cerrar el ciclo vigente ni abrir uno nuevo.
    */
   public async advanceProcessStage(
     activityId: number,
     stageId: number,
     assignedToId?: number,
     notes?: string,
-    dryRun = true,
+    dryRun = false,
+    forceNewCycle = false,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
-    const effectiveAssignedToId = assignedToId || authManager.getResponsibleId();
+    const effectiveAssignedToId =
+      assignedToId || authManager.getResponsibleId();
+
+    const history = await this.getProcessStageHistory(activityId);
+    const maxCycle =
+      history.length > 0
+        ? Math.max(...history.map((h) => h.iterationNumber || 1))
+        : 1;
+    const existingInCurrentCycle = history.find(
+      (h) => (h.iterationNumber || 1) === maxCycle && h.stageId === stageId,
+    );
+
+    if (existingInCurrentCycle && !forceNewCycle) {
+      logger.info(
+        `Reutilizando stageProgressId ${existingInCurrentCycle.id} de la etapa ${stageId} en el Ciclo ${maxCycle} (sin abrir nuevo ciclo).`,
+      );
+      return {
+        ...existingInCurrentCycle,
+        dryRun: isDryRun,
+        reusedExistingCycleStage: true,
+        cycleNumber: maxCycle,
+        message: `Etapa ${existingInCurrentCycle.stageName || stageId} reutilizada en el Ciclo ${maxCycle} (stageProgressId=${existingInCurrentCycle.id}). Puedes registrar múltiples mini-actividades sin abrir un nuevo ciclo.`,
+      };
+    }
 
     if (isDryRun) {
       logger.warn(
@@ -651,6 +781,8 @@ export class ActivityService {
         stageId,
         assignedToId: effectiveAssignedToId,
         notes,
+        cycleNumber: forceNewCycle ? maxCycle + 1 : maxCycle,
+        reusedExistingCycleStage: false,
         message: `Simulación exitosa: Avance a etapa ${stageId} preparado. No se modificó la base de datos (Modo Dry-Run).`,
       };
     }
@@ -667,27 +799,227 @@ export class ActivityService {
         notes,
       },
     );
-    return response.data;
+    return {
+      ...response.data,
+      reusedExistingCycleStage: false,
+      cycleNumber: response.data?.iterationNumber || maxCycle,
+    };
+  }
+
+  /**
+   * Registra múltiples mini-actividades (StageWorkEntries) y colaboradores en una etapa,
+   * validando ANTES de mutar que todas las entradas sean válidas y que el avance acumulado no supere 100%.
+   */
+  public async registerStageWorkEntries(params: {
+    activityId: number;
+    stageProgressId?: number;
+    stageAssignedToId?: number;
+    existingCollaboratorIds?: number[];
+    entries: StageWorkEntryInput[];
+    autoDistributeProgress?: boolean;
+    dryRun?: boolean;
+  }): Promise<any> {
+    const {
+      activityId,
+      stageProgressId,
+      stageAssignedToId,
+      existingCollaboratorIds = [],
+      entries,
+      autoDistributeProgress = false,
+      dryRun = false,
+    } = params;
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+
+    if (!entries || entries.length === 0) {
+      throw new Error(
+        "Debe proporcionar al menos una mini-actividad en workEntries.",
+      );
+    }
+
+    // 1. Validación previa completa ANTES de cualquier escritura
+    const validatedEntries = entries.map((entry, idx) => {
+      if (!entry.hoursWorked || entry.hoursWorked <= 0) {
+        throw new Error(
+          `La mini-actividad #${idx + 1} debe tener hoursWorked > 0.`,
+        );
+      }
+      if (
+        entry.progressDelta !== undefined &&
+        (entry.progressDelta < 0 || entry.progressDelta > 100)
+      ) {
+        throw new Error(
+          `La mini-actividad #${idx + 1} tiene progressDelta inválido (${entry.progressDelta}). Debe estar entre 0 y 100.`,
+        );
+      }
+      const effectiveDate = resolveEffectiveWorkDate(entry.workDate);
+      return {
+        ...entry,
+        effectiveWorkDate: effectiveDate.workDate,
+        retroactiveDays: effectiveDate.retroactiveDays,
+        retroactiveWarning: effectiveDate.retroactiveWarning,
+      };
+    });
+
+    const detail = await this.getActivityDetail(activityId);
+    const currentProgress = Number(detail?.progressPercentage ?? 0);
+
+    const explicitSum = validatedEntries.reduce(
+      (sum, e) => sum + (e.progressDelta !== undefined ? e.progressDelta : 0),
+      0,
+    );
+    const entriesWithoutDelta = validatedEntries.filter(
+      (e) => e.progressDelta === undefined,
+    );
+
+    if (autoDistributeProgress && entriesWithoutDelta.length > 0) {
+      const remaining = Math.max(
+        0,
+        Math.round((100 - currentProgress - explicitSum) * 100) / 100,
+      );
+      const count = entriesWithoutDelta.length;
+      const base = Math.floor((remaining * 100) / count) / 100;
+      let leftover = Math.round((remaining - base * count) * 100) / 100;
+
+      for (let i = 0; i < entriesWithoutDelta.length; i++) {
+        const extra = i === entriesWithoutDelta.length - 1 ? leftover : 0;
+        entriesWithoutDelta[i].progressDelta =
+          Math.round((base + extra) * 100) / 100;
+      }
+    }
+
+    const totalDelta = validatedEntries.reduce(
+      (sum, e) => sum + (e.progressDelta ?? 0),
+      0,
+    );
+    if (currentProgress + totalDelta > 100.01) {
+      throw new Error(
+        `El progreso acumulado superaría el 100%: progreso actual=${currentProgress}%, suma de mini-actividades=${totalDelta}% (total=${currentProgress + totalDelta}%).`,
+      );
+    }
+
+    // 2. Resolver stageProgressId si no fue pasado explícitamente
+    let targetProgressId = stageProgressId;
+    let resolvedStageAssignedToId = stageAssignedToId;
+    const knownCollaborators = new Set<number>(existingCollaboratorIds);
+
+    if (!targetProgressId && !isDryRun) {
+      const history = await this.getProcessStageHistory(activityId);
+      const maxCycle =
+        history.length > 0
+          ? Math.max(...history.map((h) => h.iterationNumber || 1))
+          : 1;
+      const inCycle = history.filter(
+        (h) => (h.iterationNumber || 1) === maxCycle,
+      );
+      const activeOrLast =
+        inCycle.find((h) => h.isActive) || inCycle[inCycle.length - 1];
+      targetProgressId = activeOrLast?.id;
+      if (activeOrLast?.assignedToId)
+        resolvedStageAssignedToId = activeOrLast.assignedToId;
+      for (const c of activeOrLast?.collaborators || []) {
+        if (c.responsibleId) knownCollaborators.add(c.responsibleId);
+      }
+    }
+
+    if (!targetProgressId && !isDryRun) {
+      throw new Error(
+        `La actividad ${activityId} no tiene una etapa activa o registrada en el ciclo actual. Avance a una etapa primero.`,
+      );
+    }
+
+    // 3. Registrar colaboradores distintos al responsable principal de la etapa
+    const collaboratorsAdded: any[] = [];
+    for (const entry of validatedEntries) {
+      const respId = entry.responsibleId;
+      if (
+        respId &&
+        respId !== resolvedStageAssignedToId &&
+        !knownCollaborators.has(respId)
+      ) {
+        knownCollaborators.add(respId);
+        if (targetProgressId) {
+          try {
+            const collabRes = await this.addStageCollaborator(
+              targetProgressId,
+              respId,
+              isDryRun,
+            );
+            collaboratorsAdded.push({
+              responsibleId: respId,
+              result: collabRes,
+            });
+          } catch (err: any) {
+            logger.warn(
+              `Aviso al agregar colaborador ${respId} en etapa ${targetProgressId}: ${err?.message}`,
+            );
+          }
+        } else if (isDryRun) {
+          collaboratorsAdded.push({
+            responsibleId: respId,
+            dryRun: true,
+            status: "SIMULATION_SUCCESS",
+          });
+        }
+      }
+    }
+
+    // 4. Registrar cada mini-actividad (StageWorkEntry)
+    const entriesLogged: any[] = [];
+    for (const entry of validatedEntries) {
+      const res = await timesheetService.logWorkHours(
+        {
+          activityId,
+          stageProgressId: targetProgressId,
+          hoursWorked: entry.hoursWorked,
+          workDate: entry.effectiveWorkDate,
+          notes: entry.notes,
+          progressDelta: entry.progressDelta ?? 0,
+          responsibleId: entry.responsibleId,
+        },
+        isDryRun,
+      );
+      entriesLogged.push(res);
+    }
+
+    const totalHoursLogged =
+      Math.round(
+        validatedEntries.reduce((sum, e) => sum + e.hoursWorked, 0) * 100,
+      ) / 100;
+
+    return {
+      dryRun: isDryRun,
+      status: isDryRun ? "SIMULATION_SUCCESS" : "SUCCESS",
+      activityId,
+      stageProgressId: targetProgressId || "AUTO_RESOLVED",
+      entriesCount: entriesLogged.length,
+      totalHoursLogged,
+      totalProgressDelta: totalDelta,
+      previousProgress: currentProgress,
+      estimatedNewProgress: Math.min(
+        100,
+        Math.round((currentProgress + totalDelta) * 100) / 100,
+      ),
+      collaboratorsAdded,
+      entriesLogged,
+    };
   }
 
   /**
    * Avanza secuencialmente TODAS las etapas pendientes de una actividad hasta la etapa final.
-   * Si autoDistributeProgress o completeOnFinish es true, reparte equitativamente el 100% del progreso
-   * (o el porcentaje restante hasta 100%) entre las etapas que se avancen y registra su correspondiente
-   * entrada de tiempo y avance porcentual (progressDelta).
    */
   public async advanceAllProcessStages(
     activityId: number,
     assignedToId?: number,
     notes?: string,
-    dryRun = true,
+    dryRun = false,
     productId?: number,
     completeOnFinish = false,
     autoDistributeProgress = false,
     totalHours?: number,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
-    const effectiveAssignedToId = assignedToId || authManager.getResponsibleId();
+    const effectiveAssignedToId =
+      assignedToId || authManager.getResponsibleId();
 
     logger.info(
       `Avanzando automáticamente todas las etapas para la actividad ${activityId}...`,
@@ -719,16 +1051,17 @@ export class ActivityService {
     const shouldDistribute = autoDistributeProgress || completeOnFinish;
     const remainingProgress = Math.max(0, 100 - currentProgress);
 
-    // Calcular distribución de progreso entre las etapas a avanzar
     const stageCount = stages.length;
-    const baseDelta = stageCount > 0 ? Math.floor(remainingProgress / stageCount) : 0;
+    const baseDelta =
+      stageCount > 0 ? Math.floor(remainingProgress / stageCount) : 0;
     let remainder = stageCount > 0 ? remainingProgress % stageCount : 0;
-
-    // Calcular horas si se especificaron
-    const baseHours = totalHours ? Number((totalHours / stageCount).toFixed(2)) : undefined;
+    const baseHours = totalHours
+      ? Number((totalHours / stageCount).toFixed(2))
+      : undefined;
 
     const results = [];
     let accumulatedSimulatedProgress = currentProgress;
+    const nowMxIso = getCurrentMexicoDateTimeIso();
 
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i];
@@ -739,7 +1072,10 @@ export class ActivityService {
       if (shouldDistribute) {
         deltaForStage = baseDelta + (remainder > 0 ? 1 : 0);
         if (remainder > 0) remainder--;
-        accumulatedSimulatedProgress = Math.min(100, accumulatedSimulatedProgress + deltaForStage);
+        accumulatedSimulatedProgress = Math.min(
+          100,
+          accumulatedSimulatedProgress + deltaForStage,
+        );
       }
 
       const stageNotes = notes || `Avance a etapa: ${stage.name || sId}`;
@@ -761,7 +1097,7 @@ export class ActivityService {
               activityId,
               stageProgressId: isDryRun ? undefined : stageProgressId,
               hoursWorked: hoursToLog,
-              workDate: new Date().toISOString(),
+              workDate: nowMxIso,
               notes: `Trabajo registrado en etapa '${stage.name || sId}' (+${deltaForStage}% avance)`,
               progressDelta: deltaForStage,
               responsibleId: effectiveAssignedToId,
@@ -769,7 +1105,9 @@ export class ActivityService {
             dryRun,
           );
         } catch (err: any) {
-          logger.warn(`No se pudo registrar tiempo para etapa ${sId}: ${err?.message}`);
+          logger.warn(
+            `No se pudo registrar tiempo para etapa ${sId}: ${err?.message}`,
+          );
         }
       }
 
@@ -786,10 +1124,11 @@ export class ActivityService {
     if (completeOnFinish) {
       const closeRes = await this.closeActivity(
         activityId,
-        notes || "Conclusión automática de actividad tras avanzar todas las etapas y alcanzar el 100% de avance",
+        notes ||
+          "Conclusión automática de actividad tras avanzar todas las etapas y alcanzar el 100% de avance",
         undefined,
         dryRun,
-        true, // force = true en este flujo porque ya se distribuyó el 100% de progreso
+        true,
       );
       return {
         dryRun: isDryRun,
@@ -835,19 +1174,20 @@ export class ActivityService {
 
   /**
    * Agrega una observación o nota de cualquier tipo (General, Blocker, Agreement, Risk, etc.).
-   * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
   public async addObservation(
     activityId: number,
     type: string,
     content: string,
     collaboratorId?: number,
-    dryRun = true,
+    dryRun = false,
     createdBy?: string,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
-    const effectiveCollaboratorId = collaboratorId || authManager.getResponsibleId();
-    const effectiveCreatedBy = createdBy || authManager.getResponsibleName() || 'Usuario Institucional';
+    const effectiveCollaboratorId =
+      collaboratorId || authManager.getResponsibleId();
+    const effectiveCreatedBy =
+      createdBy || authManager.getResponsibleName() || "Usuario Institucional";
 
     if (isDryRun) {
       logger.warn(
@@ -889,10 +1229,11 @@ export class ActivityService {
   public async addStageCollaborator(
     progressId: number,
     responsibleId?: number,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
-    const effectiveResponsibleId = responsibleId || authManager.getResponsibleId();
+    const effectiveResponsibleId =
+      responsibleId || authManager.getResponsibleId();
 
     if (isDryRun) {
       logger.warn(
@@ -927,7 +1268,7 @@ export class ActivityService {
   public async removeStageCollaborator(
     progressId: number,
     collaboratorId: number,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -952,16 +1293,20 @@ export class ActivityService {
     const response = await apiClient.delete(
       `/api/v1/process-stages/progress/${progressId}/collaborators/${collaboratorId}`,
     );
-    return response.data || { success: true, message: `Colaborador ${collaboratorId} removido de etapa ${progressId}.` };
+    return (
+      response.data || {
+        success: true,
+        message: `Colaborador ${collaboratorId} removido de etapa ${progressId}.`,
+      }
+    );
   }
 
   /**
    * Elimina permanentemente una actividad por su ID numérico o clave.
-   * OPERACIÓN CRÍTICA Y PELIGROSA: Interceptada estrictamente en modo dry-run por seguridad.
    */
   public async deleteActivity(
     idOrKey: number | string,
-    dryRun = true,
+    dryRun = false,
   ): Promise<any> {
     const id = await this.resolveNumericActivityId(idOrKey);
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;

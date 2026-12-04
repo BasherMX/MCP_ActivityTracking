@@ -322,10 +322,11 @@ export const ALLOWED_INFINITIVE_VERBS = [
 export function formatStandardizedTitle(rawDescription: string, projectName?: string): string {
   let clean = rawDescription.trim().replace(/^["']|["']$/g, '');
 
-  // 1. Eliminar redundancia del nombre del proyecto
+  // 1. Eliminar redundancia del nombre del proyecto únicamente si aparece como prefijo al inicio (ej. "Comunidad Informática: ...")
   if (projectName) {
-    const projRegex = new RegExp(`\\b${projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi');
-    clean = clean.replace(projRegex, '').trim();
+    const escapedProj = projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefixRegex = new RegExp(`^${escapedProj}\\s*[:\\-–]\\s*`, 'i');
+    clean = clean.replace(prefixRegex, '').trim();
   }
 
   // 2. Si ya viene con verbo en infinitivo permitido, capitalizarlo y mantenerlo

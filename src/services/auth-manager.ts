@@ -17,6 +17,10 @@ class AuthManager {
   // Promesas de autenticación activas para evitar peticiones duplicadas simultáneas por usuario
   private pendingAuth = new Map<string, Promise<string | null>>();
 
+  // Caché de identidad por token para evitar consultas repetidas cuando se usa PAT o JWT sin login directo
+  private tokenIdentityCache = new Map<string, ResponsibleDto>();
+  private pendingIdentity = new Map<string, Promise<ResponsibleDto | null>>();
+
   // Fallback para ejecución standalone (Stdio / scripts)
   private defaultToken: string | null = null;
   private defaultTokenExpiresAt: number | null = null;
@@ -35,12 +39,14 @@ class AuthManager {
     // 1. Contexto de sesión multi-usuario activo
     if (session?.token) {
       if (!session.tokenExpiresAt || session.tokenExpiresAt - now > minLifeMs) {
+        await this.ensureResponsibleIdentity(session.token);
         return session.token;
       }
     }
 
     if (session && session.username) {
       if (session.token && session.tokenExpiresAt && session.tokenExpiresAt - now > minLifeMs) {
+        await this.ensureResponsibleIdentity(session.token);
         return session.token;
       }
 
@@ -78,6 +84,7 @@ class AuthManager {
       }
       this.defaultToken = configuredToken;
       this.defaultTokenExpiresAt = null;
+      await this.ensureResponsibleIdentity(configuredToken);
       return configuredToken;
     }
 
@@ -95,6 +102,96 @@ class AuthManager {
     }
 
     return await this.authenticate(env.AUTH_USERNAME, env.AUTH_PASSWORD);
+  }
+
+  /**
+   * Resuelve dinámicamente la identidad (ResponsibleDto) cuando la sesión usa un token PAT o JWT
+   * sin haber pasado por /Responsibles/authenticate, evitando IDs nulos o usuarios fijos.
+   */
+  public async ensureResponsibleIdentity(token: string): Promise<ResponsibleDto | null> {
+    if (!token) return null;
+
+    const existing = this.getCachedResponsible();
+    if (existing && existing.id > 0) {
+      return existing;
+    }
+
+    const session = getCurrentSession();
+    const cachedByToken = this.tokenIdentityCache.get(token);
+    if (cachedByToken) {
+      if (session) session.responsibleInfo = cachedByToken;
+      else this.defaultResponsibleInfo = cachedByToken;
+      return cachedByToken;
+    }
+
+    const pending = this.pendingIdentity.get(token);
+    if (pending) return pending;
+
+    const resolvePromise = (async () => {
+      try {
+        let jwtId: number | undefined;
+        let jwtUsername: string | undefined;
+
+        // Intentar extraer claims si el token es un JWT
+        const parts = token.split('.');
+        if (parts.length === 3) {
+          try {
+            const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+            const rawId = payload.nameid || payload.sub || payload.responsibleId;
+            if (rawId && /^\d+$/.test(String(rawId))) {
+              jwtId = Number(rawId);
+            }
+            const rawUser = payload.unique_name || payload.username || payload.preferred_username;
+            if (typeof rawUser === 'string' && rawUser.trim()) {
+              jwtUsername = rawUser.trim();
+            }
+          } catch {
+            // No es JWT decodificable
+          }
+        }
+
+        const targetUsername = (
+          session?.username ||
+          jwtUsername ||
+          (!session ? env.AUTH_USERNAME : '')
+        )
+          .trim()
+          .toLowerCase();
+
+        if (!jwtId && !targetUsername) {
+          return null;
+        }
+
+        const response = await apiClient.get<ResponsibleDto[]>('/api/v1/Responsibles/active', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const list = response.data || [];
+        const matched = list.find(
+          (r) =>
+            (jwtId !== undefined && r.id === jwtId) ||
+            (targetUsername !== '' && r.username?.toLowerCase() === targetUsername),
+        );
+
+        if (matched) {
+          this.tokenIdentityCache.set(token, matched);
+          if (session) {
+            session.responsibleInfo = matched;
+          } else {
+            this.defaultResponsibleInfo = matched;
+          }
+          logger.info(`Identidad de sesión resuelta dinámicamente: ${matched.fullName} (ID ${matched.id}).`);
+          return matched;
+        }
+      } catch (err: any) {
+        logger.warn(`No se pudo resolver identidad dinámica desde token: ${err?.message || err}`);
+      } finally {
+        this.pendingIdentity.delete(token);
+      }
+      return null;
+    })();
+
+    this.pendingIdentity.set(token, resolvePromise);
+    return resolvePromise;
   }
 
   /**
@@ -134,7 +231,6 @@ class AuthManager {
         };
 
         const response = await apiClient.post<ResponsibleDto>('/api/v1/Responsibles/authenticate', body, {
-          // La petición de login nunca debe llevar header de autorización previo
           headers: {
             Authorization: '',
           },
@@ -142,7 +238,7 @@ class AuthManager {
 
         if (response.data && response.data.token) {
           const token = response.data.token;
-          let expiresAt = Date.now() + 8 * 60 * 60 * 1000; // 8 horas por defecto
+          let expiresAt = Date.now() + 8 * 60 * 60 * 1000;
 
           try {
             const parts = token.split('.');
@@ -164,14 +260,12 @@ class AuthManager {
 
           this.userAuthCache.set(authKey, authData);
 
-          // Si estamos en una sesión activa, asignarle sus datos
           if (session && session.username.toLowerCase() === authKey) {
             session.token = token;
             session.tokenExpiresAt = expiresAt;
             session.responsibleInfo = response.data;
           }
 
-          // Si es el usuario por defecto o stdio
           if (username.toLowerCase() === env.AUTH_USERNAME.toLowerCase()) {
             this.defaultToken = token;
             this.defaultTokenExpiresAt = expiresAt;
@@ -208,6 +302,7 @@ class AuthManager {
       }
       if (session.token) {
         this.invalidatedTokens.add(session.token);
+        this.tokenIdentityCache.delete(session.token);
       }
       session.token = undefined;
       session.tokenExpiresAt = undefined;
@@ -217,6 +312,7 @@ class AuthManager {
       const configuredToken = this.getConfiguredToken();
       if (configuredToken) {
         this.invalidatedTokens.add(configuredToken);
+        this.tokenIdentityCache.delete(configuredToken);
       }
       this.userAuthCache.delete(env.AUTH_USERNAME.toLowerCase());
       this.defaultToken = null;
@@ -263,6 +359,9 @@ class AuthManager {
         return cached.responsibleInfo;
       }
     }
+    if (session) {
+      return null;
+    }
     return this.defaultResponsibleInfo;
   }
 
@@ -273,6 +372,9 @@ class AuthManager {
     const info = this.getCachedResponsible();
     if (info && typeof info.id === 'number' && info.id > 0) {
       return info.id;
+    }
+    if (getCurrentSession()) {
+      return 0;
     }
     return env.DEFAULT_RESPONSIBLE_ID || 0;
   }

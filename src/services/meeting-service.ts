@@ -47,7 +47,7 @@ export class MeetingService {
       attendeeIds?: number[];
       activityKey?: string;
     },
-    dryRun = true
+    dryRun = false
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -87,7 +87,7 @@ export class MeetingService {
       attendeeIds?: number[];
       activityKey?: string;
     },
-    dryRun = true
+    dryRun = false
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
@@ -113,7 +113,7 @@ export class MeetingService {
    * Elimina una reunión agendada o registrada en el sistema.
    * SEGURIDAD EN PRODUCCIÓN: Interceptado en modo dry-run.
    */
-  public async deleteMeeting(id: number, dryRun = true): Promise<any> {
+  public async deleteMeeting(id: number, dryRun = false): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
 
     if (isDryRun) {

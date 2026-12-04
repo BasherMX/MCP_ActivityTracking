@@ -171,11 +171,10 @@ function extractCredentials(req: Request): RequestCredentials {
   const authorization = req.headers.authorization || '';
   const bearerToken = authorization.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
   const token = bearerToken || (req.headers['x-auth-token'] as string | undefined)?.trim();
-  if (token) {
-    return { username: '', token };
-  }
-
   let username = (req.headers['x-auth-username'] as string) || (req.query.username as string) || '';
+  if (token) {
+    return { username: username.trim(), token };
+  }
   let password = (req.headers['x-auth-password'] as string) || (req.query.password as string) || '';
   // Compatibilidad heredada: Basic Auth en Authorization header.
   if (!username && authorization.startsWith('Basic ')) {

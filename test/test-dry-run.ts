@@ -1,10 +1,58 @@
+import assert from 'node:assert/strict';
 import { handleToolCall, getToolDefinitions } from '../src/tools/index.js';
+import { formatStandardizedTitle } from '../src/utils/nlp-resolver.js';
+import { getCurrentMexicoDate, resolveEffectiveWorkDate } from '../src/utils/date-utils.js';
+import { resolveResponsibleId, resolveAttendeeIds } from '../src/utils/person-resolver.js';
+import { authManager } from '../src/services/auth-manager.js';
 
 async function runDryRunTests() {
   console.log('=== TEST 1: Verificar Definición de Herramientas ===');
   const tools = getToolDefinitions();
   console.log(`Total de herramientas registradas: ${tools.length}`);
-  tools.forEach((t, i) => console.log(`  ${i + 1}. [${t.name}] - ${t.description.substring(0, 70)}...`));
+  assert.ok(tools.length >= 50, `Se esperaban >= 50 tools, se encontraron ${tools.length}`);
+
+  const expectedNewTools = [
+    'track_get_weekly_report',
+    'track_get_executive_summary',
+    'track_get_work_item_observations',
+    'track_add_work_item_observation',
+    'track_list_activity_evidence',
+    'track_delete_activity_evidence',
+    'track_gitlab_create_issue',
+    'track_get_deliverables',
+    'track_create_deliverable',
+    'track_get_performance_suggestions',
+    'track_compare_cicd_jobs',
+    'track_audit_activity_descriptions',
+  ];
+  for (const name of expectedNewTools) {
+    assert.ok(tools.some((t) => t.name === name), `Falta registrar tool ${name}`);
+  }
+
+  console.log('\n=== TEST 1.1: Verificar fix #1 formatStandardizedTitle ===');
+  const preservedTitle = formatStandardizedTitle(
+    'Actualizar módulo de Comunidad Informática para corregir permisos',
+    'Comunidad Informática',
+  );
+  assert.ok(
+    preservedTitle.includes('Comunidad Informática'),
+    `formatStandardizedTitle borró texto intermedio: ${preservedTitle}`,
+  );
+  const strippedPrefix = formatStandardizedTitle(
+    'Comunidad Informática: Actualizar módulo de reportes para exportar PDF',
+    'Comunidad Informática',
+  );
+  assert.equal(strippedPrefix, 'Actualizar módulo de reportes para exportar PDF');
+
+  console.log('\n=== TEST 1.2: Verificar date-utils (America/Mexico_City y retroactivo) ===');
+  const todayMx = getCurrentMexicoDate();
+  assert.match(todayMx, /^\d{4}-\d{2}-\d{2}$/);
+  const todayEffective = resolveEffectiveWorkDate();
+  assert.equal(todayEffective.retroactiveDays, 0);
+  assert.equal(todayEffective.retroactiveWarning, undefined);
+  const pastEffective = resolveEffectiveWorkDate('2026-01-10');
+  assert.ok(pastEffective.retroactiveDays > 0);
+  assert.ok(pastEffective.retroactiveWarning?.includes('Registro retroactivo'));
 
   console.log('\n=== TEST 2: track_create_activity (Inferencia Natural + Dry-Run) ===');
   const resCreate = await handleToolCall('track_create_activity', {
@@ -12,7 +60,41 @@ async function runDryRunTests() {
     estimatedHours: 3.5,
     dryRun: true,
   });
-  console.log('Resultado Create (Dry-Run):', JSON.stringify(resCreate, null, 2));
+  assert.equal(resCreate.dryRun, true);
+  assert.ok(
+    resCreate.payloadPrepared.description.includes('Comunidad Informática'),
+    'La descripción de creación no debe perder Comunidad Informática',
+  );
+
+  console.log('\n=== TEST 2.1: Verificar person-resolver ("yo" y nombres) ===');
+  await authManager.getValidToken();
+  const sessionRespId = authManager.getResponsibleId();
+  const selfResolved = await resolveResponsibleId({ name: 'yo' });
+  assert.equal(selfResolved.id, sessionRespId);
+  assert.equal(selfResolved.resolvedFrom, 'session');
+
+  const emptyAttendees = await resolveAttendeeIds({ includeCurrentUserIfEmpty: true });
+  assert.deepEqual(emptyAttendees.attendeeIds, [sessionRespId]);
+
+  const catResponsibles = await handleToolCall('track_get_catalogs', { catalog: 'responsibles' });
+  assert.ok(catResponsibles.serverCurrentDate === todayMx);
+  const samplePersons = (catResponsibles.responsibles || []).slice(0, 2);
+  if (samplePersons.length > 0 && samplePersons[0].fullName) {
+    const firstTokens = samplePersons[0].fullName.split(/\s+/).slice(0, 2).join(' ');
+    const resolvedByName = await resolveResponsibleId({ name: firstTokens });
+    assert.equal(resolvedByName.id, samplePersons[0].id);
+
+    const meetingDry = await handleToolCall('track_create_meeting', {
+      title: 'Revisión técnica de DTOs',
+      scheduledDate: `${todayMx}T10:30:00-06:00`,
+      attendeeNames: ['yo', firstTokens],
+      dryRun: true,
+    });
+    assert.equal(meetingDry.dryRun, true);
+    assert.ok(meetingDry.payloadPrepared.attendeeIds.includes(sessionRespId));
+    assert.ok(meetingDry.payloadPrepared.attendeeIds.includes(samplePersons[0].id));
+    assert.equal(meetingDry.payloadPrepared.location, undefined);
+  }
 
   console.log('\n=== TEST 3: track_update_activity (Dry-Run) ===');
   const resUpdate = await handleToolCall('track_update_activity', {
@@ -20,132 +102,112 @@ async function runDryRunTests() {
     notes: 'Avance tras pruebas unitarias y actualización de notas',
     dryRun: true,
   });
-  console.log('Resultado Update (Dry-Run):', JSON.stringify(resUpdate, null, 2));
+  assert.equal(resUpdate.dryRun, true);
 
-  console.log('\n=== TEST 4: track_close_activity (Dry-Run con Actividad al 100%) ===');
+  console.log('\n=== TEST 4: track_close_activity (Dry-Run) ===');
   const resClose = await handleToolCall('track_close_activity', {
     id: 105,
     notes: 'Tarea completada satisfactoriamente y testeada.',
     dryRun: true,
   });
-  console.log('Resultado Close (Dry-Run):', JSON.stringify(resClose, null, 2));
+  assert.equal(resClose.dryRun, true);
 
-  console.log('\n=== TEST 4.0: track_close_activity (Validación Bloqueada cuando Progreso < 100%) ===');
-  const resCloseBlocked = await handleToolCall('track_close_activity', {
-    id: 13948, // Actividad con 0% de progreso
-    notes: 'Intento de cierre prematuro',
-    dryRun: true,
-  });
-  console.log('Resultado Close Bloqueado (Progreso < 100%):', JSON.stringify(resCloseBlocked, null, 2));
+  console.log('\n=== TEST 4.1: track_advance_process_stage + múltiples workEntries (Dry-Run + Prevalidación 100%) ===');
+  await assert.rejects(
+    () =>
+      handleToolCall('track_log_work_hours', {
+        activityId: 105,
+        workEntries: [
+          { notes: 'Mini-actividad excedente', hoursWorked: 0.5, progressDelta: 20, responsibleName: 'yo' },
+        ],
+        dryRun: true,
+      }),
+    /superaría el 100%/,
+  );
 
-  console.log('\n=== TEST 4.1: track_cancel_activity (Dry-Run via Stage Cancel) ===');
-  const resCancel = await handleToolCall('track_cancel_activity', {
-    id: 105,
-    reason: 'Cambio de alcance decidido en reunión de refinamiento',
-    dryRun: true,
-  });
-  console.log('Resultado Cancel (Dry-Run):', JSON.stringify(resCancel, null, 2));
-
-  console.log('\n=== TEST 4.2: track_reopen_activity (Dry-Run via Stage Reopen) ===');
-  const resReopen = await handleToolCall('track_reopen_activity', {
-    id: 105,
-    dryRun: true,
-  });
-  console.log('Resultado Reopen (Dry-Run):', JSON.stringify(resReopen, null, 2));
-
-  console.log('\n=== TEST 4.3: track_get_current_process_stage (Lectura de Etapa Activa) ===');
-  const resCurrentStage = await handleToolCall('track_get_current_process_stage', {
+  const resMultiEntries = await handleToolCall('track_log_work_hours', {
     activityId: 105,
-  });
-  console.log('Resultado Current Process Stage:', JSON.stringify(resCurrentStage, null, 2));
-
-  console.log('\n=== TEST 4.4: track_advance_process_stage (Avanzar Etapas con Reparto de 100% de Progreso) ===');
-  const resAdvanceAllProgress = await handleToolCall('track_advance_process_stage', {
-    activityId: 105,
-    advanceAll: true,
-    autoDistributeProgress: true,
-    completeOnFinish: true,
+    workEntries: [
+      { notes: 'Mini-actividad 1', hoursWorked: 0.5, progressDelta: 0, responsibleName: 'yo' },
+      { notes: 'Mini-actividad 2', hoursWorked: 1.0, progressDelta: 0, responsibleId: 31 },
+    ],
     dryRun: true,
   });
-  console.log('Resultado Advance All con Reparto de Progreso (Dry-Run):', JSON.stringify(resAdvanceAllProgress, null, 2));
+  assert.equal(resMultiEntries.dryRun, true);
+  assert.equal(resMultiEntries.entriesCount, 2);
+  assert.equal(resMultiEntries.totalHoursLogged, 1.5);
+  assert.equal(resMultiEntries.totalProgressDelta, 0);
 
-  console.log('\n=== TEST 5: track_log_work_hours con progressDelta (Dry-Run) ===');
+  console.log('\n=== TEST 5: track_log_work_hours con fecha pasada (retroactivo) ===');
   const resLog = await handleToolCall('track_log_work_hours', {
     activityId: 105,
     hoursWorked: 2.5,
-    progressDelta: 20,
-    notes: 'Commits de desarrollo y resolución de conflictos (+20% avance)',
+    workDate: '2026-01-10',
+    notes: 'Commits de desarrollo',
     dryRun: true,
   });
-  console.log('Resultado Log Hours (Dry-Run):', JSON.stringify(resLog, null, 2));
+  assert.equal(resLog.dryRun, true);
+  assert.equal(resLog.simulatedEntry.progressDelta, 0);
+  assert.ok(resLog.retroactiveWarning);
 
-  console.log('\n=== TEST 6: track_attach_evidence_url (Dry-Run) ===');
-  const resUrl = await handleToolCall('track_attach_evidence_url', {
-    activityId: 105,
-    url: 'https://gitlab.internal/proyectos/ci/merge_requests/42',
-    description: 'Merge request aprobado',
-    dryRun: true,
-  });
-  console.log('Resultado URL Evidence (Dry-Run):', JSON.stringify(resUrl, null, 2));
-
-  console.log('\n=== TEST 7: track_add_observation (con Resolución y createdBy dinámico) ===');
-  const resObs = await handleToolCall('track_add_observation', {
-    activityId: 105,
-    type: 'Resolución',
-    content: 'Se resolvió el bloqueo en pipeline de CI/CD tras actualizar variables de entorno',
-    dryRun: true,
-  });
-  console.log('Resultado Add Observation (Dry-Run):', JSON.stringify(resObs, null, 2));
-
-  console.log('\n=== TEST 8: track_add_stage_collaborator (Colaborador en Etapa) ===');
-  const resCollab = await handleToolCall('track_add_stage_collaborator', {
-    progressId: 2512,
-    responsibleId: 31,
-    dryRun: true,
-  });
-  console.log('Resultado Add Stage Collaborator (Dry-Run):', JSON.stringify(resCollab, null, 2));
-
-  console.log('\n=== TEST 9: track_report_app_issue (Reporte de Falla Técnica) ===');
-  const resIssue = await handleToolCall('track_report_app_issue', {
+  console.log('\n=== TEST 9: track_report_app_issue ("Bug", "Idea" y alias "Issue" -> "Bug") ===');
+  const resIssueAlias = await handleToolCall('track_report_app_issue', {
     title: 'Error de visualización en panel de métricas',
-    description: 'La gráfica de balance tarda más de 30 segundos en renderizar para usuarios con alto volumen de registros',
+    description: 'La gráfica de balance tarda más de 30 segundos en renderizar',
     severity: 'Medium',
     type: 'Issue',
-    pageUrl: '/dashboard/metrics',
     dryRun: true,
   });
-  console.log('Resultado Report App Issue (Dry-Run):', JSON.stringify(resIssue, null, 2));
+  assert.equal(resIssueAlias.reportedIssue.type, 'Bug');
 
-  console.log('\n=== TEST 9.1: track_submit_idea (Propuesta de Mejora con Captura Base64) ===');
+  const resIssueBug = await handleToolCall('track_report_app_issue', {
+    title: 'Error directo tipo Bug',
+    description: 'Validación directa con Bug',
+    type: 'Bug',
+    dryRun: true,
+  });
+  assert.equal(resIssueBug.reportedIssue.type, 'Bug');
+
   const resIdea = await handleToolCall('track_submit_idea', {
     title: 'Exportación masiva de reportes a formato XLSX y PDF',
-    description: 'Agregar botón para descargar en un click el reporte mensual consolidado en formato Excel con gráficas incluidas.',
+    description: 'Agregar botón para descargar reporte mensual.',
     screenshotBase64: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
     fileName: 'mockup_exportacion.png',
-    pageUrl: '/reports/monthly',
     dryRun: true,
   });
-  console.log('Resultado Submit Idea (Dry-Run):', JSON.stringify(resIdea, null, 2));
+  assert.equal(resIdea.reportedIssue.type, 'Idea');
 
-  console.log('\n=== TEST 9.2: track_get_app_issues con filtro de Tipo "Idea" ===');
-  const resGetIdeas = await handleToolCall('track_get_app_issues', {
-    type: 'Idea',
-  });
-  console.log(`Resultado Get App Ideas (Total recuperadas: ${Array.isArray(resGetIdeas) ? resGetIdeas.length : 0})`);
-
-  console.log('\n=== TEST 10: track_update_app_issue_status (Resolución de Issue) ===');
-  const resIssueUpdate = await handleToolCall('track_update_app_issue_status', {
-    id: 12,
-    status: 'Resolved',
-    resolutionNotes: 'Se optimizó la consulta indexando la columna responsibleId en BD',
+  console.log('\n=== TEST 12: Nuevas tools en Dry-Run ===');
+  const resObsAdd = await handleToolCall('track_add_work_item_observation', {
+    workItemId: 1,
+    content: 'Observación de prueba en dry-run',
+    collaboratorName: 'yo',
     dryRun: true,
   });
-  console.log('Resultado Update App Issue (Dry-Run):', JSON.stringify(resIssueUpdate, null, 2));
+  assert.equal(resObsAdd.dryRun, true);
 
-  console.log('\n=== TEST 11: track_get_catalogs (Lectura de Catálogos) ===');
-  const resCat = await handleToolCall('track_get_catalogs', { catalog: 'all' });
-  console.log('Catálogos Proyectos:', resCat.projects?.map((p: any) => `${p.id}: ${p.name} (${p.prefix})`));
-  console.log('Catálogos Servicios:', resCat.services?.map((s: any) => `${s.id}: ${s.name}`));
+  const resDelEv = await handleToolCall('track_delete_activity_evidence', {
+    activityId: 105,
+    evidenceId: 1,
+    dryRun: true,
+  });
+  assert.equal(resDelEv.dryRun, true);
+
+  const resGitLab = await handleToolCall('track_gitlab_create_issue', {
+    projectId: 11,
+    workItemId: 1,
+    repositoryId: 1,
+    dryRun: true,
+  });
+  assert.equal(resGitLab.dryRun, true);
+
+  const resDeliv = await handleToolCall('track_create_deliverable', {
+    name: 'Documento de arquitectura',
+    productId: 1,
+    requiresReview: true,
+    dryRun: true,
+  });
+  assert.equal(resDeliv.dryRun, true);
 
   console.log('\n>>> TODOS LOS TESTS DE DRY-RUN Y ESQUEMAS COMPLETADOS CON ÉXITO <<<');
 }

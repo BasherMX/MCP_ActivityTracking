@@ -7,6 +7,7 @@ import {
   FALLBACK_ACTIVITY_PRIORITIES,
 } from '../config/constants.js';
 import { logger } from '../utils/logger.js';
+import { getCurrentMexicoDate } from '../utils/date-utils.js';
 
 export class CatalogService {
   private projectsCache: ProjectDto[] | null = null;
@@ -114,6 +115,8 @@ export class CatalogService {
 
   /**
    * Obtiene dinámicamente el último Sprint activo para un proyecto.
+   * Prioriza: 1) ventana de fechas actual (America/Mexico_City), 2) estado Active/Current/InProgress,
+   * 3) endDate/startDate más reciente, 4) ID descendente.
    */
   public async getLatestSprintForProject(projectId: number): Promise<any | null> {
     const sprints = await this.getSprints(projectId);
@@ -121,14 +124,50 @@ export class CatalogService {
       return null;
     }
 
-    // Ordenar por ID descendente o por fecha de inicio para obtener el más reciente
+    const todayMx = getCurrentMexicoDate(); // YYYY-MM-DD
+    const todayDateOnly = todayMx.substring(0, 10);
+
+    const toDateOnly = (v?: string | null): string | null => {
+      if (!v) return null;
+      const m = String(v).match(/^(\d{4}-\d{2}-\d{2})/);
+      return m ? m[1] : null;
+    };
+
+    const parseMs = (v?: string | null): number => {
+      if (!v) return 0;
+      const t = new Date(v).getTime();
+      return Number.isNaN(t) ? 0 : t;
+    };
+
+    const isCurrentWindow = (s: any): boolean => {
+      const start = toDateOnly(s.startDate);
+      const end = toDateOnly(s.endDate);
+      if (!start || !end) return false;
+      return start <= todayDateOnly && todayDateOnly <= end;
+    };
+
+    const isActiveStatus = (s: any): boolean =>
+      typeof s.status === 'string' && /^(active|current|inprogress)$/i.test(s.status.trim());
+
     sprints.sort((a, b) => {
-      const idA = a.id || 0;
-      const idB = b.id || 0;
-      return idB - idA;
+      const winA = isCurrentWindow(a) ? 1 : 0;
+      const winB = isCurrentWindow(b) ? 1 : 0;
+      if (winA !== winB) return winB - winA;
+
+      const actA = isActiveStatus(a) ? 1 : 0;
+      const actB = isActiveStatus(b) ? 1 : 0;
+      if (actA !== actB) return actB - actA;
+
+      const endA = parseMs(a.endDate) || parseMs(a.startDate);
+      const endB = parseMs(b.endDate) || parseMs(b.startDate);
+      if (endA !== endB) return endB - endA;
+
+      return (b.id || 0) - (a.id || 0);
     });
 
-    logger.info(`Último sprint dinámico encontrado para proyecto ${projectId}: ID ${sprints[0].id} (${sprints[0].name || sprints[0].sprintName || 'Sprint'})`);
+    logger.info(
+      `Último sprint dinámico encontrado para proyecto ${projectId}: ID ${sprints[0].id} (${sprints[0].name || sprints[0].sprintName || 'Sprint'}, estado: ${sprints[0].status || 'N/A'})`,
+    );
     return sprints[0];
   }
 

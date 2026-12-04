@@ -7,6 +7,7 @@ import { authManager } from './auth-manager.js';
 import { activityService } from './activity-service.js';
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
+import { ActivityEvidenceDto } from '../types/openapi.js';
 
 export interface UploadEvidenceOptions {
   filePath?: string;
@@ -20,15 +21,76 @@ export interface UploadEvidenceOptions {
 
 export class EvidenceService {
   /**
+   * Lista las evidencias (archivos y URLs) asociadas a una actividad (100% LECTURA).
+   */
+  public async listActivityEvidence(activityIdentifier: number | string): Promise<{
+    activityId: number;
+    count: number;
+    evidences: ActivityEvidenceDto[];
+  }> {
+    await authManager.getValidToken();
+    const activityId = await activityService.resolveNumericActivityId(activityIdentifier);
+
+    try {
+      logger.info(`Listando evidencias de la actividad ${activityId}...`);
+      const response = await apiClient.get<ActivityEvidenceDto[]>(`/api/v1/activities/${activityId}/evidence`);
+      const evidences = response.data || [];
+      return {
+        activityId,
+        count: evidences.length,
+        evidences,
+      };
+    } catch (error: any) {
+      logger.error(`Error al listar evidencias de actividad ${activityId}:`, error?.response?.data || error?.message);
+      throw error;
+    }
+  }
+
+  /**
+   * Elimina una evidencia específica de una actividad.
+   */
+  public async deleteActivityEvidence(
+    activityIdentifier: number | string,
+    evidenceId: number,
+    dryRun = false
+  ): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    const activityId = await activityService.resolveNumericActivityId(activityIdentifier);
+
+    if (isDryRun) {
+      logger.warn(`[DRY-RUN INTERCEPTOR] Simulación de eliminación de evidencia ${evidenceId} en actividad ${activityId}.`);
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `DELETE /api/v1/activities/${activityId}/evidence/${evidenceId}`,
+        activityId,
+        evidenceId,
+        message: `Simulación exitosa: Evidencia ${evidenceId} validada para eliminación en actividad ${activityId} (Modo Dry-Run).`,
+      };
+    }
+
+    await authManager.getValidToken();
+    logger.info(`[PRODUCCIÓN REAL] Eliminando evidencia ${evidenceId} de actividad ${activityId}...`);
+    const response = await apiClient.delete(`/api/v1/activities/${activityId}/evidence/${evidenceId}`);
+    return {
+      deleted: true,
+      activityId,
+      evidenceId,
+      targetEndpoint: `DELETE /api/v1/activities/${activityId}/evidence/${evidenceId}`,
+      data: response.data,
+      message: `Evidencia ${evidenceId} eliminada correctamente de la actividad ${activityId}.`,
+    };
+  }
+
+  /**
    * Adjunta un archivo de evidencia a una actividad (soporta archivo local, texto directo o Base64).
    * Funciona transparentemente en entornos locales y contenedores Podman/Docker sin filesystem compartido.
-   * SEGURIDAD EN PRODUCCIÓN: Si dryRun es true, valida existencia y tipo sin subir nada.
    */
   public async uploadEvidenceFile(
     activityIdentifier: number | string,
     options: UploadEvidenceOptions | string,
     description?: string,
-    dryRun = true
+    dryRun = false
   ): Promise<any> {
     const targetOptions: UploadEvidenceOptions =
       typeof options === 'string'
@@ -60,12 +122,12 @@ export class EvidenceService {
       } else {
         throw new Error(
           `El archivo '${targetOptions.filePath}' no existe en el entorno del servidor MCP. ` +
-          `Si el servidor está en un contenedor Podman/Docker, proporcione el contenido directamente en el argumento 'content' o 'fileContent' (texto) o 'fileContentBase64' (base64) junto con 'fileName' (ej. '${path.basename(targetOptions.filePath)}').`
+          `Si el servidor está en un contenedor o cliente remoto sin acceso al disco local, envíe el contenido en 'fileContentBase64' (para PDFs/imágenes/binarios) o 'content' (para texto) junto con 'fileName' (ej. '${path.basename(targetOptions.filePath)}').`
         );
       }
     } else {
       throw new Error(
-        "Debe proporcionar 'content'/'fileContent' (texto directo), 'fileContentBase64' (base64) o 'filePath' (ruta local accesible)."
+        "Debe proporcionar 'fileContentBase64' (base64 para binarios/PDF/imágenes), 'content'/'fileContent' (texto directo) o 'filePath' (ruta accesible para el servidor MCP)."
       );
     }
 
@@ -107,13 +169,12 @@ export class EvidenceService {
 
   /**
    * Adjunta un enlace URL como evidencia (GitLab MR, Issue, Documento).
-   * SEGURIDAD EN PRODUCCIÓN: Si dryRun es true, valida URI sin llamar a la API.
    */
   public async attachEvidenceUrl(
     activityIdentifier: number | string,
     url: string,
     description?: string,
-    dryRun = true
+    dryRun = false
   ): Promise<any> {
     const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
     const activityId = await activityService.resolveNumericActivityId(activityIdentifier);
@@ -144,4 +205,3 @@ export class EvidenceService {
 }
 
 export const evidenceService = new EvidenceService();
-

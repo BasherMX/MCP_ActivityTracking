@@ -12,11 +12,61 @@ import { evidenceService } from "../services/evidence-service.js";
 import { incidenceService } from "../services/incidence-service.js";
 import { appIssueService } from "../services/app-issue-service.js";
 import { reportService } from "../services/report-service.js";
+import { workItemObservationService } from "../services/work-item-observation-service.js";
+import { gitlabService } from "../services/gitlab-service.js";
+import { deliverableService } from "../services/deliverable-service.js";
+import { performanceService } from "../services/performance-service.js";
+import { auditService } from "../services/audit-service.js";
 import { authManager } from "../services/auth-manager.js";
-import { inferActivityMetadata, formatStandardizedTitle, resolveResponsibleFromText, cleanEmailOrTicketText } from "../utils/nlp-resolver.js";
+import {
+  inferActivityMetadata,
+  formatStandardizedTitle,
+  cleanEmailOrTicketText,
+} from "../utils/nlp-resolver.js";
+import {
+  getCurrentMexicoDate,
+  getCurrentMexicoDateTimeIso,
+  resolveEffectiveWorkDate,
+} from "../utils/date-utils.js";
+import {
+  resolveResponsibleId,
+  resolveAttendeeIds,
+} from "../utils/person-resolver.js";
 import { env } from "../config/env.js";
 import { getCurrentSession } from "../services/session-context.js";
 
+const DRY_RUN_DESC =
+  "Modo simulación opcional (por defecto false = ejecución real). Use dryRun: true únicamente cuando el usuario pida una prueba, simulación o propuesta.";
+
+const WorkEntryItemSchema = z.object({
+  notes: z
+    .string()
+    .optional()
+    .describe("Descripción de la mini-actividad o trabajo realizado en la etapa."),
+  hoursWorked: z
+    .number()
+    .positive()
+    .describe("Horas invertidas en esta mini-actividad (> 0)."),
+  progressDelta: z
+    .number()
+    .min(0)
+    .max(100)
+    .optional()
+    .describe("Porcentaje de avance que aporta esta mini-actividad (0-100). La suma total de la actividad debe llegar al 100%."),
+  workDate: z
+    .string()
+    .optional()
+    .describe("Fecha del trabajo (YYYY-MM-DD o ISO 8601). Si se omite, usa la fecha real actual en America/Mexico_City."),
+  responsibleId: z
+    .number()
+    .int()
+    .optional()
+    .describe("ID del responsable/colaborador que realizó esta mini-actividad."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable/colaborador de esta mini-actividad (se resuelve automáticamente sin pedir ID)."),
+});
 
 // ============================================================================
 // ESQUEMAS ZOD DINÁMICOS Y REACTIVOS
@@ -28,7 +78,7 @@ export const GetSprintWorkItemsSchema = z.object({
     .int()
     .optional()
     .describe(
-      "ID numérico del Sprint a consultar. Si se omite, se resuelve DINÁMICAMENTE el último sprint activo del proyecto.",
+      "ID numérico del Sprint a consultar. Si se omite, se resuelve DINÁMICAMENTE el sprint activo actual del proyecto.",
     ),
   projectId: z
     .number()
@@ -46,7 +96,7 @@ export const GetSprintWorkItemsSchema = z.object({
   assignedTo: z
     .string()
     .optional()
-    .describe('Filtro opcional por nombre o usuario asignado.'),
+    .describe("Filtro opcional por nombre o usuario asignado."),
 });
 
 export const SyncSprintsSchema = z.object({
@@ -68,7 +118,14 @@ export const SyncSprintsSchema = z.object({
     .int()
     .optional()
     .describe(
-      "ID opcional del sprint específico a sincronizar. Si se omite, sincroniza dinámicamente el último sprint activo.",
+      "ID opcional del sprint específico a sincronizar. Si se omite, sincroniza dinámicamente el sprint activo actual.",
+    ),
+  fixSyncDates: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe(
+      "Si es true, ejecuta primero POST /api/v1/Sprints/fix-sync-dates/{projectId} para reparar fechas de sincronización antes de sincronizar.",
     ),
 });
 
@@ -77,17 +134,15 @@ export const GetMyActivitiesSchema = z.object({
     .number()
     .int()
     .optional()
-    .describe("ID numérico del responsable (omita para usar el usuario autenticado por defecto)."),
+    .describe("ID numérico del responsable (omita para usar el usuario autenticado en sesión)."),
   responsibleName: z
     .string()
     .optional()
-    .describe("Nombre o apellido del responsable (ej. 'Adrian', 'Mariana') para resolver su ID dinámicamente."),
+    .describe("Nombre, apellido o 'yo' del responsable (ej. 'yo', 'Adrian', 'Mariana'). Se resuelve dinámicamente sin pedir ID."),
   status: z
     .string()
     .default("InProgress")
-    .describe(
-      "Filtro de estado de la actividad (InProgress, Pending, Completed, All).",
-    ),
+    .describe("Filtro de estado de la actividad (InProgress, Pending, Completed, All)."),
   projectId: z
     .number()
     .int()
@@ -96,7 +151,7 @@ export const GetMyActivitiesSchema = z.object({
   projectName: z
     .string()
     .optional()
-    .describe("Filtro opcional por nombre de proyecto."),
+    .describe("Filtro opcional por nombre o prefijo de proyecto."),
 });
 
 export const SearchActivitiesSchema = z.object({
@@ -130,7 +185,11 @@ export const GetMetricsAndBalanceSchema = z.object({
     .number()
     .int()
     .optional()
-    .describe("ID del responsable (omita para usar el usuario autenticado por defecto)."),
+    .describe("ID del responsable (omita para usar el usuario autenticado en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable a consultar (se resuelve automáticamente sin pedir ID)."),
   period: z
     .enum(["today", "current_week", "current_month", "custom"])
     .default("current_week")
@@ -138,26 +197,22 @@ export const GetMetricsAndBalanceSchema = z.object({
   startDate: z
     .string()
     .optional()
-    .describe(
-      "Fecha inicio en formato ISO o YYYY-MM-DD (solo si period es custom).",
-    ),
+    .describe("Fecha inicio en formato ISO o YYYY-MM-DD (solo si period es custom)."),
   endDate: z
     .string()
     .optional()
-    .describe(
-      "Fecha fin en formato ISO o YYYY-MM-DD (solo si period es custom).",
-    ),
+    .describe("Fecha fin en formato ISO o YYYY-MM-DD (solo si period es custom)."),
 });
 
 export const GetMeetingsSchema = z.object({
   startDate: z
     .string()
     .optional()
-    .describe("Fecha inicio ISO para filtrar reuniones."),
+    .describe("Fecha inicio ISO o YYYY-MM-DD para filtrar reuniones."),
   endDate: z
     .string()
     .optional()
-    .describe("Fecha fin ISO para filtrar reuniones."),
+    .describe("Fecha fin ISO o YYYY-MM-DD para filtrar reuniones."),
   activityId: z
     .number()
     .int()
@@ -168,13 +223,29 @@ export const GetMeetingsSchema = z.object({
 export const CreateMeetingSchema = z.object({
   title: z.string().min(3).describe("Título o asunto de la reunión."),
   description: z.string().optional().describe("Descripción o agenda de la reunión."),
-  scheduledDate: z.string().describe("Fecha y hora programada en formato ISO 8601 (ej. '2026-10-05T09:00:00')."),
+  scheduledDate: z
+    .string()
+    .describe("Fecha y hora programada en formato ISO 8601 (ej. '2026-12-04T10:30:00-06:00')."),
   durationMinutes: z.number().int().positive().default(30).describe("Duración en minutos (ej. 30, 60)."),
-  location: z.string().default("Oficina / Teams").describe("Ubicación o enlace de Teams."),
-  type: z.number().int().default(0).describe("Tipo de reunión (0 = Internal, 1 = Client, 2 = Planning, 3 = Review, 4 = Retrospective, 5 = Other)."),
-  attendeeIds: z.array(z.number().int()).optional().describe("IDs de responsables asistentes (ej. [12, 31])."),
+  location: z
+    .string()
+    .optional()
+    .describe("Ubicación física o enlace de Teams (opcional; no se asigna valor fijo si se omite)."),
+  type: z
+    .number()
+    .int()
+    .default(0)
+    .describe("Tipo de reunión: 0 = Internal, 1 = Client, 2 = Planning, 3 = Review, 4 = Retrospective, 5 = Other."),
+  attendeeIds: z
+    .array(z.number().int())
+    .optional()
+    .describe("IDs numéricos de asistentes (opcional si usa attendeeNames)."),
+  attendeeNames: z
+    .array(z.string())
+    .optional()
+    .describe("Nombres de asistentes y/o 'yo' (ej. ['yo', 'Isabel Cordero', 'Adrian Garcia']). El MCP busca sus IDs automáticamente; si se omiten asistentes se asigna al usuario en sesión."),
   activityKey: z.string().optional().describe("Clave de la actividad asociada."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const UpdateMeetingSchema = z.object({
@@ -184,27 +255,36 @@ export const UpdateMeetingSchema = z.object({
   scheduledDate: z.string().optional().describe("Fecha y hora programada en formato ISO 8601."),
   durationMinutes: z.number().int().positive().optional().describe("Duración en minutos."),
   location: z.string().optional().describe("Ubicación o enlace."),
-  type: z.number().int().optional().describe("Tipo de reunión (0 = Internal, 1 = Client, 2 = Planning, 3 = Review, 4 = Retrospective, 5 = Other)."),
-  status: z.number().int().optional().describe("Estado de la reunión (0 = Scheduled, 1 = InProgress, 2 = Completed, 3 = Cancelled)."),
+  type: z
+    .number()
+    .int()
+    .optional()
+    .describe("Tipo de reunión: 0 = Internal, 1 = Client, 2 = Planning, 3 = Review, 4 = Retrospective, 5 = Other."),
+  status: z
+    .number()
+    .int()
+    .optional()
+    .describe("Estado de la reunión: 0 = Scheduled, 1 = InProgress, 2 = Completed, 3 = Cancelled."),
   notes: z.string().optional().describe("Bitácora o acuerdos de la reunión."),
   attendeeIds: z.array(z.number().int()).optional().describe("IDs de responsables asistentes."),
+  attendeeNames: z
+    .array(z.string())
+    .optional()
+    .describe("Nombres de asistentes y/o 'yo' (resueltos automáticamente a IDs)."),
   activityKey: z.string().optional().describe("Clave de la actividad asociada."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const DeleteMeetingSchema = z.object({
   id: z.number().int().describe("ID numérico único de la reunión a eliminar."),
-  dryRun: z
-    .boolean()
-    .default(true)
-    .describe("Modo simulación de seguridad. Especifique dryRun: false para eliminar realmente en la base de datos."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetCatalogsSchema = z.object({
   catalog: z
     .enum(["all", "projects", "services", "products", "sprints", "responsibles", "user"])
     .default("all")
-    .describe("Catálogo específico a consultar dinámicamente."),
+    .describe("Catálogo específico: 'all', 'projects', 'services', 'products', 'sprints', 'responsibles' (para buscar personas) o 'user' (usuario autenticado en sesión)."),
   projectId: z
     .number()
     .int()
@@ -216,25 +296,21 @@ export const CreateActivitySchema = z.object({
   description: z
     .string()
     .min(3)
-    .describe("Descripción concisa de la actividad realizada o cuerpo del correo/ticket."),
+    .describe("Descripción de la actividad siguiendo el formato [Verbo en infinitivo] + [objeto específico] + para + [propósito o resultado esperado]."),
   responsibleName: z
     .string()
     .optional()
-    .describe(
-      "Nombre o apellidos del responsable a quien asignar la actividad (ej. 'Adrian Garcia Richarte', 'Adrian'). Se resuelve dinámicamente si se omite responsibleId.",
-    ),
+    .describe("Nombre, apellidos o 'yo' del responsable (ej. 'yo', 'Adrian Garcia'). Se resuelve dinámicamente; si se omite usa el usuario autenticado en sesión."),
   responsibleId: z
     .number()
     .int()
     .optional()
-    .describe("ID numérico del responsable. Omita si especifica responsibleName o usa el usuario por defecto."),
+    .describe("ID numérico del responsable. Omita si especifica responsibleName o usa el usuario autenticado en sesión."),
   projectId: z
     .number()
     .int()
     .optional()
-    .describe(
-      "ID numérico de proyecto. Si se omite, se resuelve DINÁMICAMENTE desde la lista activa de la API.",
-    ),
+    .describe("ID numérico de proyecto. Si se omite, se resuelve DINÁMICAMENTE desde la lista activa de la API."),
   projectName: z
     .string()
     .optional()
@@ -243,15 +319,11 @@ export const CreateActivitySchema = z.object({
     .number()
     .int()
     .optional()
-    .describe(
-      "ID numérico de servicio. Si se omite, se resuelve DINÁMICAMENTE desde los servicios activos de la API.",
-    ),
+    .describe("ID numérico de servicio. Si se omite, se resuelve DINÁMICAMENTE desde los servicios activos de la API."),
   type: z
     .string()
     .optional()
-    .describe(
-      "Tipo de actividad. Si se omite, se resuelve dinámicamente (Development, Maintenance, Planning, etc.).",
-    ),
+    .describe("Tipo de actividad (Development, Maintenance, Planning, Support, Operational, Desing, Analysis, Review, Training)."),
   priority: z
     .string()
     .default("Medium")
@@ -263,11 +335,11 @@ export const CreateActivitySchema = z.object({
   autoComplete: z
     .boolean()
     .default(false)
-    .describe("Si es true, marca automáticamente la actividad como Completed al 100% con fecha de cierre real."),
+    .describe("Si es true, avanza etapas y marca automáticamente la actividad como Completed al 100%."),
   autoAdvanceStages: z
     .boolean()
     .default(false)
-    .describe("Si es true, avanza dinámicamente TODAS las etapas del proceso del producto hasta completarlo en una sola ejecución."),
+    .describe("Si es true, avanza dinámicamente TODAS las etapas del proceso del producto en una sola ejecución."),
   estimatedHours: z
     .number()
     .positive()
@@ -278,29 +350,22 @@ export const CreateActivitySchema = z.object({
     .int()
     .positive()
     .optional()
-    .describe(
-      "ID de producto o entregable. Obligatorio para registrar la actividad en producción y habilitar el seguimiento por etapas.",
-    ),
-  estimatedStartDate: z.string().optional().describe("Fecha estimada de inicio en formato ISO o YYYY-MM-DD."),
+    .describe("ID de producto o entregable. Obligatorio para registrar la actividad en producción y habilitar el seguimiento por etapas."),
+  estimatedStartDate: z
+    .string()
+    .optional()
+    .describe("Fecha estimada de inicio en formato ISO o YYYY-MM-DD (si se omite, usa la fecha real actual en America/Mexico_City)."),
   estimatedDeliveryDate: z.string().optional().describe("Fecha estimada de entrega en formato ISO o YYYY-MM-DD."),
   notes: z.string().optional().describe("Notas o acuerdos adicionales."),
   support: z.string().optional().describe("Ticket o referencia de soporte."),
-  dryRun: z
-    .boolean()
-    .default(true)
-    .describe(
-      "Modo simulación de seguridad. IMPORTANTE: En true sólo simula. Especifique dryRun: false para guardar REALMENTE en la base de datos productiva.",
-    ),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const UpdateActivitySchema = z.object({
   id: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico único (ej. 9758) o clave de actividad (ej. 'CI095') a actualizar."),
-  description: z
-    .string()
-    .optional()
-    .describe("Nueva descripción o título de la actividad."),
+  description: z.string().optional().describe("Nueva descripción o título de la actividad."),
   status: z
     .string()
     .optional()
@@ -310,96 +375,47 @@ export const UpdateActivitySchema = z.object({
     .min(0)
     .max(100)
     .optional()
-    .describe("LEGACY: El progreso ya no se edita vía update; se calcula automáticamente sumando progressDelta en track_log_work_hours."),
+    .describe("LEGACY: El progreso se calcula automáticamente sumando progressDelta en mini-actividades de etapa."),
   responsibleId: z
     .number()
     .int()
     .optional()
-    .describe("ID del responsable asignado a la actividad (permite editar o reasignar actividades de cualquier persona)."),
+    .describe("ID del responsable asignado a la actividad."),
   responsibleName: z
     .string()
     .optional()
-    .describe("Nombre o apellidos del responsable (ej. 'Adrian', 'Mariana'). Se resuelve dinámicamente si se omite responsibleId."),
-  projectId: z
-    .number()
-    .int()
-    .optional()
-    .describe("ID numérico de proyecto."),
-  projectName: z
-    .string()
-    .optional()
-    .describe("Nombre o prefijo del proyecto."),
-  serviceId: z
-    .number()
-    .int()
-    .optional()
-    .describe("ID numérico de servicio."),
-  type: z
-    .string()
-    .optional()
-    .describe("Tipo de actividad (Development, Maintenance, Planning, Support, etc.)."),
-  priority: z
-    .string()
-    .optional()
-    .describe("Prioridad de la actividad (Low, Medium, High)."),
-  estimatedHours: z
-    .number()
-    .positive()
-    .optional()
-    .describe("Horas estimadas de la actividad."),
-  actualStartDate: z
-    .string()
-    .optional()
-    .describe("Fecha de inicio real en formato ISO o YYYY-MM-DD."),
-  estimatedStartDate: z
-    .string()
-    .optional()
-    .describe("Fecha de inicio estimada en formato ISO o YYYY-MM-DD."),
-  estimatedDeliveryDate: z
-    .string()
-    .optional()
-    .describe("Fecha de entrega estimada en formato ISO o YYYY-MM-DD."),
-  actualCompletionDate: z
-    .string()
-    .optional()
-    .describe("Fecha de entrega/cierre real en formato ISO o YYYY-MM-DD."),
-  productId: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe(
-      "ID de producto o entregable para habilitar el seguimiento por etapas.",
-    ),
-  productApplicable: z
-    .boolean()
-    .optional()
-    .describe(
-      "Indica que la actividad utiliza seguimiento por producto y etapas.",
-    ),
+    .describe("Nombre, apellidos o 'yo' del responsable. Se resuelve dinámicamente sin pedir ID."),
+  projectId: z.number().int().optional().describe("ID numérico de proyecto."),
+  projectName: z.string().optional().describe("Nombre o prefijo del proyecto."),
+  serviceId: z.number().int().optional().describe("ID numérico de servicio."),
+  type: z.string().optional().describe("Tipo de actividad (Development, Maintenance, Planning, Support, etc.)."),
+  priority: z.string().optional().describe("Prioridad de la actividad (Low, Medium, High)."),
+  estimatedHours: z.number().positive().optional().describe("Horas estimadas de la actividad."),
+  actualStartDate: z.string().optional().describe("Fecha de inicio real en formato ISO o YYYY-MM-DD."),
+  estimatedStartDate: z.string().optional().describe("Fecha de inicio estimada en formato ISO o YYYY-MM-DD."),
+  estimatedDeliveryDate: z.string().optional().describe("Fecha de entrega estimada en formato ISO o YYYY-MM-DD."),
+  actualCompletionDate: z.string().optional().describe("Fecha de entrega/cierre real en formato ISO o YYYY-MM-DD."),
+  productId: z.number().int().positive().optional().describe("ID de producto o entregable para seguimiento por etapas."),
+  productApplicable: z.boolean().optional().describe("Indica que la actividad utiliza seguimiento por producto y etapas."),
   notes: z.string().optional().describe("Bitácora o notas adicionales."),
   support: z.string().optional().describe("Ticket o referencia de soporte."),
   autoComplete: z
     .boolean()
     .default(false)
-    .describe("Si es true, marca automáticamente la actividad como Completed al 100% y establece la fecha de cierre."),
+    .describe("Si es true, tras actualizar (y avanzar etapas si aplica) invoca el cierre formal de la actividad."),
   autoAdvanceStages: z
     .boolean()
     .default(false)
-    .describe("Si es true, avanza dinámicamente todas las etapas pendientes del producto hasta completarlo."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. Especifique dryRun: false para actualizar realmente en BD."),
+    .describe("Si es true, avanza dinámicamente todas las etapas pendientes del producto."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetProcessStagesSchema = z.object({
-  productId: z
-    .number()
-    .int()
-    .optional()
-    .describe("ID de producto para consultar las etapas de proceso configuradas."),
+  productId: z.number().int().optional().describe("ID de producto para consultar las etapas de proceso configuradas."),
   activityId: z
     .union([z.number().int(), z.string()])
     .optional()
-    .describe("ID o clave de actividad para consultar su historial de etapas de proceso."),
+    .describe("ID o clave de actividad para consultar su historial de ciclos y etapas de proceso."),
 });
 
 export const AdvanceProcessStageSchema = z.object({
@@ -410,34 +426,53 @@ export const AdvanceProcessStageSchema = z.object({
     .number()
     .int()
     .optional()
-    .describe("ID de la etapa del proceso a la cual avanzar. Se puede omitir si advanceAll es true."),
+    .describe("ID de la etapa del proceso. Si la etapa ya existe en el ciclo actual (y forceNewCycle es false), se reutiliza sin abrir nuevo ciclo."),
   assignedToId: z
     .number()
     .int()
     .optional()
-    .describe("ID del responsable asignado a la etapa (omita para usar el usuario autenticado de la sesión activa)."),
+    .describe("ID del responsable asignado a la etapa (omita para usar el usuario autenticado en sesión)."),
+  assignedToName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable de la etapa (resuelto automáticamente sin pedir ID)."),
   advanceAll: z
     .boolean()
     .default(false)
-    .describe("Si es true, avanza secuencialmente TODAS las etapas pendientes de la actividad."),
-  notes: z.string().optional().describe("Notas o comentarios de avance de etapa redactados técnicamente."),
+    .describe("Si es true, avanza secuencialmente TODAS las etapas pendientes del ciclo actual."),
+  forceNewCycle: z
+    .boolean()
+    .default(false)
+    .describe("Si es true, fuerza la apertura de un nuevo ciclo aunque la etapa ya exista en el ciclo actual. Por defecto false para permitir múltiples mini-actividades en el mismo ciclo."),
+  notes: z.string().optional().describe("Notas o comentarios de avance de etapa."),
+  workDate: z
+    .string()
+    .optional()
+    .describe("Fecha del trabajo en formato YYYY-MM-DD o ISO 8601 (por defecto hoy en America/Mexico_City)."),
   progressDelta: z
     .number()
+    .min(0)
+    .max(100)
     .optional()
-    .describe("Puntos porcentuales de avance a registrar en esta etapa mediante track_log_work_hours (ej. 25 para sumar 25%)."),
+    .describe("Porcentaje de avance a registrar en una sola entrada (0-100). La suma total de mini-actividades en la actividad debe dar 100%."),
   hoursWorked: z
     .number()
+    .positive()
     .optional()
-    .describe("Horas trabajadas a registrar en la etapa junto con el avance de progreso (opcional)."),
+    .describe("Horas trabajadas para entrada única en la etapa (opcional si usa workEntries)."),
+  workEntries: z
+    .array(WorkEntryItemSchema)
+    .optional()
+    .describe("Lista de múltiples mini-actividades (StageWorkEntries) para registrar en esta etapa dentro del mismo ciclo, con soporte de colaborador independiente por cada mini-actividad."),
   autoDistributeProgress: z
     .boolean()
     .default(false)
-    .describe("Si es true (o con completeOnFinish), reparte automáticamente el 100% de progreso entre las etapas que se avancen."),
+    .describe("Si es true (o con completeOnFinish), reparte automáticamente el porcentaje restante hasta completar el 100%."),
   completeOnFinish: z
     .boolean()
     .default(false)
-    .describe("Si es true y advanceAll es true, una vez distribuidas las etapas y alcanzado el 100% de progreso, cierra formalmente la actividad."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. Especifique dryRun: false para ejecutar en producción."),
+    .describe("Si es true y advanceAll es true, cierra formalmente la actividad tras completar el 100%."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetObservationsSchema = z.object({
@@ -453,59 +488,57 @@ export const AddObservationSchema = z.object({
   type: z
     .string()
     .default("General")
-    .describe("Tipo de observación o nota (General, Blocker, Agreement, Risk, Resolución, etc.). Nota: En backend v3.11+, el tipo 'Progreso' fue reemplazado por 'Resolución' para resolver bloqueadores."),
+    .describe("Tipo de observación (General, Blocker, Agreement, Risk, Resolución, etc.)."),
   content: z.string().min(1).describe("Contenido o texto de la observación/nota."),
   collaboratorId: z
     .number()
     .int()
     .optional()
-    .describe("ID del colaborador autor (omita para usar el usuario autenticado en la sesión activa)."),
+    .describe("ID del colaborador autor (omita para usar el usuario autenticado en sesión)."),
+  collaboratorName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del colaborador autor (resuelto automáticamente sin pedir ID)."),
   createdBy: z.string().optional().describe("Nombre o usuario autor de la nota."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const DeleteActivitySchema = z.object({
   id: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico (ej. 9758) o clave de la actividad (ej. 'CI095') a eliminar permanentemente."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. En true, no elimina en la base de datos productiva."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const CloseActivitySchema = z.object({
   id: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico o clave de la actividad que se concluye (ej. 9758 o 'CI095')."),
-  notes: z
-    .string()
-    .optional()
-    .describe("Resumen de cierre o notas de entregables de la actividad."),
+  notes: z.string().optional().describe("Resumen de cierre o notas de entregables de la actividad."),
   actualCompletionDate: z
     .string()
     .optional()
-    .describe("Fecha real de finalización en formato ISO 8601 o YYYY-MM-DD (por defecto momento actual)."),
+    .describe("Fecha real de finalización en formato ISO 8601 o YYYY-MM-DD (por defecto momento actual en America/Mexico_City)."),
   force: z
     .boolean()
     .default(false)
     .describe("Fuerza el cierre incluso si el progreso acumulado es menor al 100% (NO recomendado). Por defecto false."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const CancelActivitySchema = z.object({
   id: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico o clave de la actividad a cancelar (ej. 9758 o 'CI095')."),
-  reason: z
-    .string()
-    .optional()
-    .describe("Motivo opcional o justificación de la cancelación de la actividad."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  reason: z.string().optional().describe("Motivo opcional o justificación de la cancelación de la actividad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const ReopenActivitySchema = z.object({
   id: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico o clave de la actividad a reabrir (ej. 9758 o 'CI095')."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetCurrentProcessStageSchema = z.object({
@@ -523,76 +556,64 @@ export const LogWorkHoursSchema = z.object({
     .number()
     .int()
     .optional()
-    .describe("ID del avance de etapa (opcional)."),
+    .describe("ID del progreso de etapa (opcional; si se omite se resuelve automáticamente de la etapa activa/última del ciclo vigente)."),
   hoursWorked: z
     .number()
     .positive()
-    .describe("Cantidad de horas a registrar (ej. 1.5, 3)."),
+    .optional()
+    .describe("Cantidad de horas de la entrada única (obligatorio salvo que se envíe workEntries)."),
   workDate: z
     .string()
-    .default(() => new Date().toISOString())
-    .describe("Fecha en la que se laboró (ISO 8601 o YYYY-MM-DD)."),
-  notes: z
-    .string()
     .optional()
-    .describe("Detalle de tareas o commits correspondientes a estas horas."),
+    .describe("Fecha en la que se laboró (YYYY-MM-DD o ISO 8601). Si se omite, usa la fecha real actual en America/Mexico_City."),
+  notes: z.string().optional().describe("Detalle de la mini-actividad o commits correspondientes a estas horas."),
   progressDelta: z
     .number()
+    .min(-100)
+    .max(100)
     .optional()
-    .describe("Avance o retroceso porcentual en la actividad (ej. +25 para sumar 25%, -10 para restar). El backend acumula y acota automáticamente el Progreso entre 0 y 100%."),
+    .describe("Avance porcentual que aporta esta mini-actividad (por defecto 0). La suma total de la actividad debe llegar al 100%."),
   responsibleId: z
     .number()
     .int()
     .optional()
-    .describe("ID del responsable (omita para usar el usuario autenticado por defecto)."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+    .describe("ID del responsable (omita para usar el usuario autenticado en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable/colaborador (resuelto automáticamente sin pedir ID)."),
+  workEntries: z
+    .array(WorkEntryItemSchema)
+    .optional()
+    .describe("Múltiples mini-actividades (StageWorkEntries) a registrar en la etapa del ciclo actual, con soporte de colaborador distinto por cada entrada."),
+  autoDistributeProgress: z
+    .boolean()
+    .default(false)
+    .describe("Si es true y usa workEntries sin progressDelta explícito, distribuye el porcentaje restante hasta alcanzar el 100%."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const UploadEvidenceFileSchema = z.object({
   activityId: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico de la actividad (ej. 9758) o clave de actividad (ej. 'CI095')."),
-  fileName: z
-    .string()
-    .optional()
-    .describe("Nombre del archivo de evidencia (ej. 'CI095.md', 'evidencia.txt', 'captura.png')."),
-  content: z
-    .string()
-    .optional()
-    .describe("Contenido en texto plano o markdown del archivo a subir como evidencia. RECOMENDADO para asistentes IA / entornos en contenedor Podman."),
-  fileContent: z
-    .string()
-    .optional()
-    .describe("Alias de 'content'. Texto del archivo a subir."),
-  fileContentBase64: z
-    .string()
-    .optional()
-    .describe("Contenido codificado en Base64 para archivos binarios (imágenes, PDFs, zips)."),
-  filePath: z
-    .string()
-    .optional()
-    .describe("Ruta del archivo local (solo si el servidor corre localmente con acceso a esa ruta en disco)."),
-  description: z
-    .string()
-    .optional()
-    .describe("Descripción breve o justificación de la evidencia."),
-  mimeType: z
-    .string()
-    .optional()
-    .describe("Tipo MIME opcional (ej. 'text/markdown', 'image/png')."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. Especifique dryRun: false para subir realmente a la API."),
+  fileName: z.string().optional().describe("Nombre del archivo de evidencia (ej. 'CI095.md', 'evidencia.pdf', 'captura.png')."),
+  content: z.string().optional().describe("Contenido en texto plano o markdown del archivo."),
+  fileContent: z.string().optional().describe("Alias de 'content'."),
+  fileContentBase64: z.string().optional().describe("Contenido en Base64 para archivos binarios (PDF, imágenes, zip) o clientes en contenedor/remotos."),
+  filePath: z.string().optional().describe("Ruta local al archivo (solo si el servidor MCP corre en el mismo host con acceso a esa ruta)."),
+  description: z.string().optional().describe("Descripción breve o justificación de la evidencia."),
+  mimeType: z.string().optional().describe("Tipo MIME opcional (ej. 'application/pdf', 'image/png')."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const AttachEvidenceUrlSchema = z.object({
   activityId: z
     .union([z.number().int(), z.string()])
     .describe("ID numérico de la actividad (ej. 9758) o clave de actividad (ej. 'CI095')."),
-  url: z
-    .string()
-    .url()
-    .describe("URL válida de evidencia (Merge Request GitLab, commit, docs)."),
+  url: z.string().url().describe("URL válida de evidencia (Merge Request GitLab, commit, docs)."),
   description: z.string().optional().describe("Descripción del enlace."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetIncidenciasSchema = z.object({
@@ -600,59 +621,60 @@ export const GetIncidenciasSchema = z.object({
     .number()
     .int()
     .optional()
-    .describe("ID del responsable (omita para usar el usuario autenticado por defecto)."),
+    .describe("ID del responsable (omita para usar el usuario autenticado en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable a consultar (resuelto automáticamente)."),
   year: z.number().int().optional().describe("Año opcional para filtrar (ej. 2026)."),
   month: z.number().int().optional().describe("Mes opcional para filtrar (1-12)."),
 });
 
 export const CreateIncidenciaSchema = z.object({
-  type: z
-    .string()
-    .default("Asueto")
-    .describe("Tipo de incidencia (Asueto, Vacaciones, Permiso, Omisión, Incapacidad)."),
-  startDate: z
-    .string()
-    .describe("Fecha inicio en formato YYYY-MM-DD o ISO 8601 (ej. '2026-11-02')."),
-  endDate: z
-    .string()
-    .describe("Fecha fin en formato YYYY-MM-DD o ISO 8601 (ej. '2026-11-02')."),
-  hours: z
-    .number()
-    .optional()
-    .describe("Horas de incidencia si es parcial. Omitir si es día completo."),
-  notes: z
-    .string()
-    .optional()
-    .describe("Notas o motivo de la incidencia (ej. 'Día de muertos')."),
+  type: z.string().default("Asueto").describe("Tipo de incidencia (Asueto, Vacaciones, Permiso, Omisión, Incapacidad)."),
+  startDate: z.string().describe("Fecha inicio en formato YYYY-MM-DD o ISO 8601 (ej. '2026-12-04')."),
+  endDate: z.string().describe("Fecha fin en formato YYYY-MM-DD o ISO 8601 (ej. '2026-12-04')."),
+  hours: z.number().optional().describe("Horas de incidencia si es parcial. Omitir si es día completo."),
+  notes: z.string().optional().describe("Notas o motivo de la incidencia."),
   responsibleId: z
     .number()
     .int()
     .optional()
-    .describe("ID del responsable (omita para usar el usuario autenticado por defecto)."),
-  dryRun: z
-    .boolean()
-    .default(true)
-    .describe("Modo simulación de seguridad."),
+    .describe("ID del responsable (omita para usar el usuario autenticado en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable (resuelto automáticamente sin pedir ID)."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const DeleteIncidenciaSchema = z.object({
   id: z.number().int().describe("ID numérico de la incidencia a eliminar."),
-  dryRun: z
-    .boolean()
-    .default(true)
-    .describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const AddStageCollaboratorSchema = z.object({
   progressId: z.number().int().describe("ID del progreso de etapa (stageProgressId)."),
-  responsibleId: z.number().int().optional().describe("ID del colaborador a asignar (omita para usar usuario autenticado)."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  responsibleId: z
+    .number()
+    .int()
+    .optional()
+    .describe("ID del colaborador a asignar (omita para usar usuario autenticado en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del colaborador a asignar a la etapa (resuelto automáticamente sin pedir ID)."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const RemoveStageCollaboratorSchema = z.object({
   progressId: z.number().int().describe("ID del progreso de etapa (stageProgressId)."),
-  collaboratorId: z.number().int().describe("ID del colaborador a remover."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  collaboratorId: z.number().int().optional().describe("ID del colaborador a remover (opcional si pasa collaboratorName)."),
+  collaboratorName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del colaborador a remover (resuelto automáticamente)."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const SyncSprintWorkItemsSchema = z.object({
@@ -660,17 +682,21 @@ export const SyncSprintWorkItemsSchema = z.object({
 });
 
 export const GetDailyReportSchema = z.object({
-  startDate: z.string().optional().describe("Fecha inicio en formato YYYY-MM-DD o ISO 8601 (omita para hoy)."),
-  endDate: z.string().optional().describe("Fecha fin en formato YYYY-MM-DD o ISO 8601 (omita para hoy)."),
-  today: z.string().optional().describe("Fecha de referencia 'hoy' (omita para hoy actual)."),
+  startDate: z.string().optional().describe("Fecha inicio en formato YYYY-MM-DD o ISO 8601 (omita para hoy en America/Mexico_City). Soporta rango de fechas junto con endDate."),
+  endDate: z.string().optional().describe("Fecha fin en formato YYYY-MM-DD o ISO 8601 (omita para hoy en America/Mexico_City)."),
+  today: z.string().optional().describe("Fecha de referencia 'hoy' (omita para hoy actual en America/Mexico_City)."),
   serviceIds: z.union([z.string(), z.number().int()]).optional().describe("ID o lista de IDs de servicio para filtrar."),
 });
 
 export const GetCapacityWorkloadSchema = z.object({
-  year: z.number().int().optional().describe("Año a consultar (ej. 2026)."),
-  month: z.number().int().optional().describe("Mes a consultar (1-12)."),
+  year: z.number().int().optional().describe("Año a consultar (ej. 2026). Por defecto año actual."),
+  month: z.number().int().optional().describe("Mes a consultar (1-12). Por defecto mes actual."),
   projectId: z.number().int().optional().describe("ID de proyecto opcional."),
   responsibleId: z.number().int().optional().describe("ID del responsable a inspeccionar (omita para usar usuario en sesión)."),
+  responsibleName: z
+    .string()
+    .optional()
+    .describe("Nombre o 'yo' del responsable a inspeccionar (resuelto automáticamente sin pedir ID)."),
 });
 
 function resolveScreenshotAttachment(params: {
@@ -705,9 +731,10 @@ function resolveScreenshotAttachment(params: {
 export const GetAppIssuesSchema = z.object({
   id: z.number().int().optional().describe("ID del issue técnico o idea a consultar puntualmente."),
   type: z
-    .enum(["Issue", "Idea", "All"])
+    .enum(["Bug", "Idea", "All", "Issue"])
     .default("All")
-    .describe("Filtro por tipo de reporte: 'Issue' (fallas/bugs), 'Idea' (propuestas de mejora) o 'All'."),
+    .transform((v) => (v === "Issue" ? "Bug" : v))
+    .describe("Filtro por tipo de reporte: 'Bug' (fallas/bugs; acepta alias 'Issue'), 'Idea' (propuestas de mejora) o 'All'."),
   status: z.string().optional().describe("Filtro de estado del issue o idea (Open, In Progress, Resolved, Closed)."),
   severity: z.string().optional().describe("Filtro de severidad (Low, Medium, High, Critical)."),
   reportedById: z.number().int().optional().describe("Filtro por ID de quien reportó."),
@@ -716,13 +743,20 @@ export const GetAppIssuesSchema = z.object({
 export const ReportAppIssueSchema = z.object({
   title: z.string().min(3).max(200).describe("Título breve del error o propuesta reportada."),
   description: z.string().min(5).max(4000).describe("Descripción detallada del fallo, propuesta o comportamiento observado."),
-  type: z.enum(["Issue", "Idea"]).default("Issue").describe("Tipo de reporte: 'Issue' (error técnico/bug) o 'Idea' (propuesta de mejora)."),
-  severity: z.enum(["Low", "Medium", "High", "Critical"]).optional().describe("Severidad técnica. Si se omite, se deduce ('Medium' para Issue, 'Low' para Idea)."),
+  type: z
+    .enum(["Bug", "Idea", "Issue"])
+    .default("Bug")
+    .transform((v) => (v === "Issue" ? "Bug" : v))
+    .describe("Tipo de reporte permitido por la API: 'Bug' (error técnico; acepta alias 'Issue' convertido a 'Bug') o 'Idea' (propuesta de mejora)."),
+  severity: z
+    .enum(["Low", "Medium", "High", "Critical"])
+    .optional()
+    .describe("Severidad técnica. Si se omite, se deduce ('Medium' para Bug, 'Low' para Idea)."),
   pageUrl: z.string().max(500).optional().describe("URL o vista del sistema donde ocurrió el problema o aplicaría la idea."),
   screenshotBase64: z.string().optional().describe("Captura de pantalla en Base64 para adjuntar al reporte (opcional)."),
   screenshotPath: z.string().optional().describe("Ruta local al archivo de captura de pantalla para adjuntar (opcional)."),
   fileName: z.string().optional().describe("Nombre opcional del archivo adjunto (ej. 'error.png', 'captura.jpg')."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. En true valida sin insertar en base de datos."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const SubmitIdeaSchema = z.object({
@@ -732,18 +766,115 @@ export const SubmitIdeaSchema = z.object({
   screenshotPath: z.string().optional().describe("Ruta local al archivo de imagen o mockup para adjuntar como evidencia de la propuesta (opcional)."),
   fileName: z.string().optional().describe("Nombre del archivo adjunto (ej. 'propuesta_mejora.png')."),
   pageUrl: z.string().max(500).optional().describe("URL o sección de la aplicación donde aplicaría la mejora (opcional)."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad. En true valida sin registrar en base de datos."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const UpdateAppIssueStatusSchema = z.object({
   id: z.number().int().describe("ID del issue a actualizar."),
   status: z.string().describe("Nuevo estado (In Progress, Resolved, Closed, etc.)."),
   resolutionNotes: z.string().max(2000).optional().describe("Notas técnicas o comentarios sobre la solución del issue."),
-  dryRun: z.boolean().default(true).describe("Modo simulación de seguridad."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
 });
 
 export const GetProjectRepositoriesSchema = z.object({
   projectId: z.number().int().describe("ID del proyecto cuyos repositorios y estado CI/CD se consultarán."),
+});
+
+// ============================================================================
+// NUEVOS ESQUEMAS ZOD (TOOLS 1, 2, 3, 4, 5, 7, 8, 10 + AUDITORÍA)
+// ============================================================================
+
+export const GetWeeklyReportSchema = z.object({
+  year: z.number().int().optional().describe("Año a consultar (por defecto año actual en America/Mexico_City)."),
+  week: z.number().int().min(1).max(53).optional().describe("Número de semana ISO (1-53)."),
+  projectId: z.number().int().optional().describe("ID numérico del proyecto para filtrar."),
+  projectName: z.string().optional().describe("Nombre o prefijo del proyecto para resolver projectId dinámicamente."),
+  productIds: z.array(z.number().int()).optional().describe("IDs de productos para filtrar."),
+  responsibleId: z.number().int().optional().describe("ID del responsable para filtrar."),
+  responsibleName: z.string().optional().describe("Nombre o 'yo' del responsable (resuelto automáticamente sin pedir ID)."),
+  serviceIds: z.array(z.number().int()).optional().describe("IDs de servicios para filtrar."),
+});
+
+export const GetExecutiveSummarySchema = z.object({
+  year: z.number().int().optional().describe("Año a consultar (por defecto año actual en America/Mexico_City)."),
+  month: z.number().int().min(1).max(12).optional().describe("Mes a consultar para KPIs (1-12, por defecto mes actual)."),
+  week: z.number().int().min(1).max(53).optional().describe("Semana ISO opcional para el resumen ejecutivo."),
+  projectId: z.number().int().optional().describe("ID numérico del proyecto."),
+  projectName: z.string().optional().describe("Nombre o prefijo del proyecto para resolver projectId dinámicamente."),
+  responsibleId: z.number().int().optional().describe("ID del responsable."),
+  responsibleName: z.string().optional().describe("Nombre o 'yo' del responsable (resuelto automáticamente sin pedir ID)."),
+  serviceIds: z.array(z.number().int()).optional().describe("IDs de servicios para filtrar."),
+  productIds: z.array(z.number().int()).optional().describe("IDs de productos para filtrar."),
+});
+
+export const GetWorkItemObservationsSchema = z.object({
+  workItemId: z.number().int().describe("ID numérico del Work Item del sprint."),
+});
+
+export const AddWorkItemObservationSchema = z.object({
+  workItemId: z.number().int().describe("ID numérico del Work Item."),
+  type: z.string().default("Observation").describe("Tipo de observación (ej. Observation, Blocker, Delay, Rework, Risk)."),
+  content: z.string().min(1).describe("Contenido o comentario de la observación."),
+  severity: z.string().default("Low").describe("Severidad (Low, Medium, High, Critical)."),
+  isDelay: z.boolean().default(false).describe("Indica si representa un retraso."),
+  delayDays: z.number().int().min(0).default(0).describe("Días de retraso asociados."),
+  isRework: z.boolean().default(false).describe("Indica si representa retrabajo."),
+  collaboratorId: z.number().int().optional().describe("ID del colaborador relacionado (opcional)."),
+  collaboratorName: z.string().optional().describe("Nombre o 'yo' del colaborador relacionado (resuelto automáticamente sin pedir ID)."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
+});
+
+export const ListActivityEvidenceSchema = z.object({
+  activityId: z
+    .union([z.number().int(), z.string()])
+    .describe("ID numérico o clave de la actividad (ej. 9758 o 'CI095')."),
+});
+
+export const DeleteActivityEvidenceSchema = z.object({
+  activityId: z
+    .union([z.number().int(), z.string()])
+    .describe("ID numérico o clave de la actividad (ej. 9758 o 'CI095')."),
+  evidenceId: z.number().int().describe("ID numérico de la evidencia a eliminar."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
+});
+
+export const GitLabCreateIssueSchema = z.object({
+  projectId: z.number().int().optional().describe("ID numérico del proyecto (si se omite, puede usar projectName o el proyecto por defecto)."),
+  projectName: z.string().optional().describe("Nombre o prefijo del proyecto (ej. 'CI', 'Comunidad Informática')."),
+  workItemId: z.number().int().describe("ID numérico del Work Item a vincular con un nuevo issue en GitLab."),
+  repositoryId: z.number().int().describe("ID numérico del repositorio GitLab destino (consultable con track_get_project_repositories)."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
+});
+
+export const GetDeliverablesSchema = z.object({
+  productId: z.number().int().optional().describe("Filtro opcional por ID de producto."),
+});
+
+export const CreateDeliverableSchema = z.object({
+  name: z.string().min(2).describe("Nombre del entregable a registrar."),
+  requiresReview: z.boolean().default(false).describe("Indica si el entregable requiere revisión."),
+  productId: z.number().int().positive().describe("ID del producto al que pertenece el entregable."),
+  dryRun: z.boolean().default(false).describe(DRY_RUN_DESC),
+});
+
+export const GetPerformanceSuggestionsSchema = z.object({
+  responsibleId: z.number().int().optional().describe("ID del responsable (omita para usar el usuario autenticado en sesión)."),
+  responsibleName: z.string().optional().describe("Nombre o 'yo' del responsable (resuelto automáticamente sin pedir ID)."),
+  year: z.number().int().optional().describe("Año a consultar (por defecto año actual en America/Mexico_City)."),
+  month: z.number().int().min(1).max(12).optional().describe("Mes a consultar (1-12, por defecto mes actual en America/Mexico_City)."),
+});
+
+export const CompareCiCdJobsSchema = z.object({
+  repositoryId: z.number().int().describe("ID numérico del repositorio a comparar contra los jobs CI/CD estándar."),
+});
+
+export const AuditActivityDescriptionsSchema = z.object({
+  responsibleIds: z
+    .array(z.number().int())
+    .optional()
+    .describe("IDs de responsables a auditar (por defecto [1, 2, 3, 4, 5, 6, 7, 8, 31])."),
+  year: z.number().int().optional().describe("Año a evaluar (por defecto año actual en America/Mexico_City)."),
+  month: z.number().int().min(1).max(12).optional().describe("Mes a evaluar (1-12, por defecto mes actual en America/Mexico_City)."),
 });
 
 // ============================================================================
@@ -761,25 +892,25 @@ export function getToolDefinitions() {
     {
       name: "track_get_sprint_work_items",
       description:
-        "Consulta los Work Items (historias, bugs, tareas) asignados a un Sprint. Si no se especifica sprintId, resuelve DINÁMICAMENTE el último sprint activo del proyecto. Operación 100% de LECTURA segura.",
+        "Consulta los Work Items (historias, bugs, tareas) asignados a un Sprint. Si se omite sprintId, resuelve DINÁMICAMENTE el sprint activo actual del proyecto por ventana de fechas. Operación 100% de LECTURA.",
       inputSchema: toJsonSchemaClean(GetSprintWorkItemsSchema),
     },
     {
       name: "track_sync_sprints",
       description:
-        "Sincroniza dinámicamente los Sprints y Work Items de un proyecto con Azure DevOps / Azure Boards. Si no se especifican IDs, resuelve el proyecto y su último sprint en tiempo real desde la API.",
+        "Sincroniza dinámicamente los Sprints y Work Items de un proyecto con Azure DevOps / Azure Boards (timeout extendido 60s). ADVERTENCIA: La sincronización refleja el estado remoto de Azure DevOps y puede eliminar work items removidos del sprint remoto. Incluye opción fixSyncDates: true si existen fechas de sincronización desfasadas.",
       inputSchema: toJsonSchemaClean(SyncSprintsSchema),
     },
     {
       name: "track_get_my_activities",
       description:
-        "Consulta las actividades asignadas en el sistema a cualquier responsable o al usuario autenticado en la sesión. Operación 100% de LECTURA segura.",
+        "Consulta las actividades asignadas al responsable o usuario autenticado en sesión, incluyendo aquellas donde participa como colaborador de etapa (etiquetando roleInActivity: 'responsible' vs 'collaborator'). Acepta responsibleName o 'yo' sin pedir IDs. Operación 100% de LECTURA.",
       inputSchema: toJsonSchemaClean(GetMyActivitiesSchema),
     },
     {
       name: "track_search_activities",
       description:
-        "Buscador global de actividades en todo el sistema por clave (ej. 'G114', 'CI095'), descripción, proyecto o responsable. Útil cuando una actividad no pertenece al usuario autenticado o se desconoce el responsable. Operación 100% LECTURA.",
+        "Buscador global de actividades en todo el sistema por clave (ej. 'G114', 'CI095'), descripción, proyecto o responsable. Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(SearchActivitiesSchema),
     },
     {
@@ -791,193 +922,190 @@ export function getToolDefinitions() {
     {
       name: "track_get_metrics_and_balance",
       description:
-        "Calcula el balance de horas laboradas por el responsable vs. la capacidad institucional (semanal o mensual) en tiempo real.",
+        "Calcula el balance de horas laboradas por un responsable vs. la capacidad institucional (semanal o mensual) en tiempo real. Acepta responsibleName o 'yo' sin pedir IDs.",
       inputSchema: toJsonSchemaClean(GetMetricsAndBalanceSchema),
     },
     {
       name: "track_get_meetings",
       description:
-        "Consulta las reuniones programadas o concluidas en el sistema para vincularlas con actividades o justificar tiempos. Operación 100% de LECTURA.",
+        "Consulta las reuniones programadas o concluidas en el sistema. Operación 100% de LECTURA.",
       inputSchema: toJsonSchemaClean(GetMeetingsSchema),
     },
     {
       name: "track_create_meeting",
       description:
-        "Registra una nueva reunión en el sistema con asistentes y tipo de sesión. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Registra una nueva reunión en el sistema. Acepta attendeeNames (ej. ['yo', 'Isabel Cordero', 'Adrian Garcia']) resolviendo sus IDs automáticamente contra el catálogo sin pedirlos al usuario; 'yo' corresponde siempre al usuario logueado en sesión. Si no se indican asistentes, asigna automáticamente al usuario en sesión. Códigos type: 0=Internal, 1=Client, 2=Planning, 3=Review, 4=Retrospective, 5=Other. Ejecución real por defecto (use dryRun: true solo para pruebas/propuestas).",
       inputSchema: toJsonSchemaClean(CreateMeetingSchema),
     },
     {
       name: "track_update_meeting",
       description:
-        "Actualiza el estado, título, temas o acuerdos de una reunión existente. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Actualiza una reunión existente (título, fecha, duración, ubicación, notas, asistentes, type o status). Acepta attendeeNames y 'yo' sin pedir IDs. Códigos type: 0=Internal, 1=Client, 2=Planning, 3=Review, 4=Retrospective, 5=Other. Códigos status: 0=Scheduled, 1=InProgress, 2=Completed, 3=Cancelled. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(UpdateMeetingSchema),
     },
     {
       name: "track_delete_meeting",
       description:
-        "Elimina una reunión agendada o registrada en el sistema por su ID numérico. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Elimina una reunión agendada o registrada en el sistema por su ID numérico. Ejecución real por defecto (use dryRun: true solo para simulación).",
       inputSchema: toJsonSchemaClean(DeleteMeetingSchema),
     },
     {
       name: "track_get_catalogs",
       description:
-        "Consulta los catálogos en tiempo real (34+ Proyectos activos, 8 Servicios, Productos, Sprints y Tipos). Operación 100% de LECTURA.",
+        "Consulta los catálogos en tiempo real y la fecha actual del servidor (America/Mexico_City). Valores válidos para 'catalog': 'all', 'projects', 'services', 'products', 'sprints', 'responsibles' (para buscar personas) y 'user' (usuario autenticado en sesión). Operación 100% de LECTURA.",
       inputSchema: toJsonSchemaClean(GetCatalogsSchema),
     },
     {
       name: "track_get_process_stages",
       description:
-        "Consulta las etapas de proceso asociadas a un producto o el historial de etapas de una actividad.",
+        "Consulta las etapas de proceso configuradas para un producto o el historial completo de ciclos y etapas de una actividad.",
       inputSchema: toJsonSchemaClean(GetProcessStagesSchema),
     },
     {
       name: "track_advance_process_stage",
       description:
-        "Avanza una actividad a una nueva etapa del proceso de producto, registrando responsable (assignedToId) y notas en esa etapa. Soporta progressDelta y hoursWorked para registrar el avance de progreso de esa etapa. Con advanceAll:true recorre secuencialmente todas las etapas pendientes; y con autoDistributeProgress o completeOnFinish reparte automáticamente el 100% de progreso entre las etapas y registra el tiempo. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Gestiona el flujo Ciclo -> Etapas -> Mini-actividades (StageWorkEntries). Si la etapa ya existe en el ciclo actual (y forceNewCycle es false), reutiliza su stageProgressId sin abrir un nuevo ciclo, permitiendo registrar una o múltiples mini-actividades (workEntries) y asignar automáticamente colaboradores distintos por mini-actividad. El total de progressDelta en la actividad debe sumar 100%. Valida fechas (default hoy MX), horas y suma<=100% ANTES de modificar datos. Acepta assignedToName/'yo' y responsibleName/'yo' sin pedir IDs. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(AdvanceProcessStageSchema),
     },
     {
       name: "track_get_observations",
-      description:
-        "Consulta las observaciones y notas registradas en una actividad.",
+      description: "Consulta las observaciones y notas registradas en una actividad.",
       inputSchema: toJsonSchemaClean(GetObservationsSchema),
     },
     {
       name: "track_add_observation",
       description:
-        "Agrega una nota u observación de cualquier tipo (General, Blocker, Agreement, Risk, etc.) a una actividad. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Agrega una nota u observación (General, Blocker, Agreement, Risk, Resolución, etc.) a una actividad. Acepta collaboratorName o 'yo' sin pedir IDs. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(AddObservationSchema),
     },
     {
       name: "track_create_activity",
       description:
-        "Registra una nueva actividad. Por defecto se asigna automáticamente al usuario actualmente autenticado en la sesión (a menos que se especifique explícitamente otro responsable mediante responsibleId o responsibleName). Si no se indican projectId o serviceId, los resuelve DINÁMICAMENTE de la lista en tiempo real de la API. Para 'Diseño' usa el valor 'Desing' (typo oficial del backend), no 'Design'. Si pasas productId, verifica que su serviceId coincida o la API rechazará la creación. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Registra una nueva actividad asignada por defecto al usuario autenticado en sesión (o al indicado en responsibleName/'yo'/responsibleId). Si se omite estimatedStartDate, usa la fecha real actual (America/Mexico_City). Preserva íntegramente el texto de descripción sin borrar nombres de proyecto intermedios. Para 'Diseño' usa 'Desing'. Ejecución real por defecto (use dryRun: true solo para propuestas/pruebas).",
       inputSchema: toJsonSchemaClean(CreateActivitySchema),
     },
     {
       name: "track_update_activity",
       description:
-        "Actualiza el progreso, estado, fechas, producto o notas de una actividad. Solo los campos enviados se modifican (el resto se preserva fusionando con el valor existente). Cambiar 'type' no está garantizado en todas las instalaciones de este conector: valida en el resultado que el campo cambió antes de asumirlo. Si vas a cerrar una actividad con producto de flujo por etapas, usa autoAdvanceStages:true o avanza las etapas antes con track_advance_process_stage — este update por sí solo no registra responsables de etapa. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Actualiza campos de una actividad preservando el resto. Acepta responsibleName o 'yo' sin pedir IDs. Si autoComplete es true (en modo real), tras actualizar invoca automáticamente el cierre formal de la actividad. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(UpdateActivitySchema),
     },
     {
       name: "track_close_activity",
       description:
-        "Concluye y cierra formalmente una actividad invocando la acción oficial de cierre de etapas (complete) del backend. REGLA ESTRICTA: La actividad debe estar al 100% de avance acumulado; si tiene menos del 100%, el cierre es bloqueado para evitar cierres prematuros. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Concluye y cierra formalmente una actividad (complete). Regla estricta: requiere 100% de avance acumulado (salvo force: true). Usa la fecha real actual (America/Mexico_City) si no se especifica fecha. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(CloseActivitySchema),
     },
     {
       name: "track_cancel_activity",
       description:
-        "Cancela una actividad en curso cerrando la etapa activa sin marcar la actividad como completada (pasa a estado Cancelled). Permite registrar un motivo opcional de cancelación. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Cancela una actividad en curso cerrando la etapa activa (estado Cancelled). Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(CancelActivitySchema),
     },
     {
       name: "track_reopen_activity",
       description:
-        "Reabre una actividad previamente completada o cancelada. Reabre la última etapa cerrada y regresa el estado de la actividad a InProgress (o Pending si no hubo etapas). SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Reabre una actividad previamente completada o cancelada reactivando su última etapa. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(ReopenActivitySchema),
     },
     {
       name: "track_get_current_process_stage",
       description:
-        "Consulta directamente la etapa del proceso actualmente activa de una actividad (devuelve stageProgressId, stageId, nombre de etapa, orden, responsable asignado y horas reales acumuladas). Operación 100% LECTURA.",
+        "Consulta la etapa del proceso actualmente activa de una actividad (stageProgressId, stageId, nombre, orden, ciclo, responsable y horas). Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetCurrentProcessStageSchema),
     },
     {
       name: "track_delete_activity",
       description:
-        "Elimina permanentemente una actividad por su ID numérico. SEGURIDAD EXTREMA: Modo Dry-Run activo por defecto.",
+        "Elimina permanentemente una actividad por su ID numérico o clave. Ejecución real por defecto (use dryRun: true para simular).",
       inputSchema: toJsonSchemaClean(DeleteActivitySchema),
     },
     {
       name: "track_log_work_hours",
       description:
-        "Registra horas trabajadas en una fecha sobre una actividad. ADVERTENCIA: en modo real (dryRun:false), stageProgressId es OBLIGATORIO cuando la actividad usa flujo de etapas por producto — el dry-run no lo valida y puede dar SIMULATION_SUCCESS aunque el real falle por falta de stageProgressId. Obtén ese id del resultado de track_advance_process_stage (campo 'id') antes de registrar horas reales sobre una actividad con producto. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Registra una o múltiples mini-actividades (StageWorkEntries) de horas y avance porcentual en la etapa del ciclo vigente de una actividad. Si se omite stageProgressId, lo resuelve automáticamente desde el historial de etapas del ciclo actual. Si se omite workDate, usa la fecha real actual (America/Mexico_City) y advierte si es retroactivo. progressDelta es opcional (default 0) y la suma total de la actividad debe dar 100%. Acepta responsibleName/'yo' sin pedir IDs. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(LogWorkHoursSchema),
     },
     {
       name: "track_upload_evidence_file",
       description:
-        "Adjunta un archivo local como evidencia. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Adjunta un archivo de evidencia a una actividad. IMPORTANTE: si el servidor MCP corre en un contenedor o entorno remoto sin acceso al disco local del usuario, envíe el contenido en 'fileContentBase64' (para PDFs, imágenes o binarios) o 'content' (para texto/markdown) junto con 'fileName'. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(UploadEvidenceFileSchema),
     },
     {
       name: "track_attach_evidence_url",
-      description:
-        "Adjunta una URL de evidencia. SEGURIDAD: Modo Dry-Run activo por defecto.",
+      description: "Adjunta una URL de evidencia a una actividad. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(AttachEvidenceUrlSchema),
     },
     {
       name: "track_get_incidencias",
       description:
-        "Consulta las incidencias del responsable (Asuetos, Vacaciones, Permisos, Omisiones, Incapacidades). Operación 100% LECTURA.",
+        "Consulta las incidencias del responsable (Asuetos, Vacaciones, Permisos, Omisiones, Incapacidades). Acepta responsibleName o 'yo' sin pedir IDs. Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetIncidenciasSchema),
     },
     {
       name: "track_create_incidencia",
       description:
-        "Registra una incidencia (Asueto, Vacaciones, Permiso, Omisión, Incapacidad). SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Registra una incidencia (Asueto, Vacaciones, Permiso, Omisión, Incapacidad). Acepta responsibleName o 'yo' sin pedir IDs (por defecto el usuario autenticado en sesión). Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(CreateIncidenciaSchema),
     },
     {
       name: "track_delete_incidencia",
-      description:
-        "Elimina una incidencia por su ID. SEGURIDAD: Modo Dry-Run activo por defecto.",
+      description: "Elimina una incidencia por su ID. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(DeleteIncidenciaSchema),
     },
     {
       name: "track_add_stage_collaborator",
       description:
-        "Asigna un colaborador formal a una etapa de proceso específica de una actividad (apoyo total en etapa). SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Asigna un colaborador formal a una etapa de proceso (stageProgressId). Acepta responsibleName o 'yo' sin pedir IDs. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(AddStageCollaboratorSchema),
     },
     {
       name: "track_remove_stage_collaborator",
       description:
-        "Remueve un colaborador de una etapa de proceso específica de una actividad. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Remueve un colaborador de una etapa de proceso. Acepta collaboratorName o 'yo' además de collaboratorId. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(RemoveStageCollaboratorSchema),
     },
     {
       name: "track_sync_sprint_work_items",
       description:
-        "Sincroniza selectivamente los work items internos de un único sprint específico desde Azure DevOps o GitLab.",
+        "Sincroniza los work items de un sprint específico desde Azure DevOps / GitLab (timeout extendido 60s). ADVERTENCIA: refleja exactamente el estado remoto y puede eliminar work items removidos del sprint en Azure DevOps.",
       inputSchema: toJsonSchemaClean(SyncSprintWorkItemsSchema),
     },
     {
       name: "track_get_daily_report",
       description:
-        "Obtiene el reporte diario consolidado de horas (actividades, etapas y reuniones) por persona y detecta días faltantes de captura. Operación 100% LECTURA.",
+        "Obtiene el reporte diario consolidado de horas (actividades, etapas y reuniones) y faltantes de captura. Soporta consultas por rango de días enviando startDate + endDate (YYYY-MM-DD). Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetDailyReportSchema),
     },
     {
       name: "track_get_capacity_workload",
       description:
-        "Consulta la capacidad esperada en horas (semanal/mensual) de una persona y verifica el porcentaje de cumplimiento institucional (alerta si es menor al 60%). Operación 100% LECTURA.",
+        "Consulta la capacidad esperada (semanal/mensual) de una persona y su porcentaje de cumplimiento. Acepta responsibleName o 'yo' sin pedir IDs. Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetCapacityWorkloadSchema),
     },
     {
       name: "track_get_app_issues",
       description:
-        "Consulta y filtra reportes de fallas técnicas (Issues) o propuestas de mejora (Ideas) de la plataforma institucional (por tipo, estado, severidad o ID). Operación 100% LECTURA.",
+        "Consulta y filtra reportes de fallas técnicas ('Bug', alias 'Issue') o propuestas de mejora ('Idea') de la plataforma institucional. Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetAppIssuesSchema),
     },
     {
       name: "track_report_app_issue",
       description:
-        "Reporta un error técnico (Issue) o una propuesta de mejora (Idea) en la aplicación institucional, con soporte opcional para captura de pantalla (screenshot en Base64 o ruta local). SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Reporta una falla técnica ('Bug'; acepta también el alias 'Issue' convertido a 'Bug') o una propuesta de mejora ('Idea') en la aplicación institucional, con captura de pantalla opcional. Ejecución real por defecto (use dryRun: true solo para pruebas).",
       inputSchema: toJsonSchemaClean(ReportAppIssueSchema),
     },
     {
       name: "track_submit_idea",
       description:
-        "Registra una propuesta de mejora o nueva idea para la plataforma institucional, con soporte para adjuntar captura de pantalla (screenshot en Base64 o ruta local). SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Registra una propuesta de mejora ('Idea') para la plataforma institucional, con captura de pantalla opcional. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(SubmitIdeaSchema),
     },
     {
       name: "track_update_app_issue_status",
       description:
-        "Actualiza el estado de un bug o issue técnico (Open, In Progress, Resolved, Closed) y registra notas de resolución técnica. SEGURIDAD: Modo Dry-Run activo por defecto.",
+        "Actualiza el estado de un bug o idea (Open, In Progress, Resolved, Closed) y notas de resolución. Ejecución real por defecto.",
       inputSchema: toJsonSchemaClean(UpdateAppIssueStatusSchema),
     },
     {
@@ -986,7 +1114,100 @@ export function getToolDefinitions() {
         "Consulta los repositorios Git vinculados a un proyecto y la información de pipelines CI/CD. Operación 100% LECTURA.",
       inputSchema: toJsonSchemaClean(GetProjectRepositoriesSchema),
     },
+    // --- NUEVAS TOOLS ---
+    {
+      name: "track_get_weekly_report",
+      description:
+        "Obtiene el reporte semanal consolidado (/api/v1/Reports/weekly) filtrable por año, semana ISO, proyecto, productos, responsable (acepta nombre o 'yo') y servicios. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(GetWeeklyReportSchema),
+    },
+    {
+      name: "track_get_executive_summary",
+      description:
+        "Obtiene el resumen ejecutivo (/api/v1/Reports/executive-summary) combinado con los KPIs de actividades (/api/v1/Reports/activity-kpis). Acepta projectName y responsibleName/'yo'. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(GetExecutiveSummarySchema),
+    },
+    {
+      name: "track_get_work_item_observations",
+      description:
+        "Consulta las observaciones y el resumen de observaciones de un Work Item del sprint (/api/v1/WorkItemObservations/workitem/{workItemId}). Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(GetWorkItemObservationsSchema),
+    },
+    {
+      name: "track_add_work_item_observation",
+      description:
+        "Registra una nueva observación sobre un Work Item de sprint (Observation, Blocker, Delay, Rework, Risk). Acepta collaboratorName/'yo' sin pedir IDs. Ejecución real por defecto.",
+      inputSchema: toJsonSchemaClean(AddWorkItemObservationSchema),
+    },
+    {
+      name: "track_list_activity_evidence",
+      description:
+        "Lista todas las evidencias (archivos y URLs) adjuntas a una actividad por su ID o clave. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(ListActivityEvidenceSchema),
+    },
+    {
+      name: "track_delete_activity_evidence",
+      description:
+        "Elimina una evidencia específica de una actividad por activityId y evidenceId. Ejecución real por defecto (use dryRun: true para simular).",
+      inputSchema: toJsonSchemaClean(DeleteActivityEvidenceSchema),
+    },
+    {
+      name: "track_gitlab_create_issue",
+      description:
+        "Crea un Issue en GitLab directamente a partir de un Work Item de sprint en el repositorio indicado. Ejecución real por defecto.",
+      inputSchema: toJsonSchemaClean(GitLabCreateIssueSchema),
+    },
+    {
+      name: "track_get_deliverables",
+      description:
+        "Lista los entregables registrados en el sistema (/api/v1/Deliverables), con filtro opcional por productId. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(GetDeliverablesSchema),
+    },
+    {
+      name: "track_create_deliverable",
+      description:
+        "Registra un nuevo entregable asociado a un producto (/api/v1/Deliverables). Ejecución real por defecto.",
+      inputSchema: toJsonSchemaClean(CreateDeliverableSchema),
+    },
+    {
+      name: "track_get_performance_suggestions",
+      description:
+        "Consulta las sugerencias de evaluación de desempeño mensual para un responsable (/api/v1/PerformanceEvaluations/suggestions/{responsibleId}/{year}/{month}). Acepta responsibleName/'yo' sin pedir IDs y usa año/mes real actual si se omiten. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(GetPerformanceSuggestionsSchema),
+    },
+    {
+      name: "track_compare_cicd_jobs",
+      description:
+        "Compara los jobs CI/CD configurados en un repositorio contra los jobs estándar institucionales (/api/v1/StandardCiCdJobs/compare/{repositoryId}). Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(CompareCiCdJobsSchema),
+    },
+    {
+      name: "track_audit_activity_descriptions",
+      description:
+        "Auditor de calidad documental con mínimo número de peticiones a la API (máx. 2 llamadas). Evalúa las descripciones de actividades del mes actual (por defecto usuarios ID 1..8 y 31) contra la fórmula '[Verbo en infinitivo] + [objeto específico] + para + [propósito o resultado esperado]', generando el documento Markdown '# Cuadro comparativo de redacción de actividades' con semáforos (✅/🟡/🔴), propuestas de redacción y sección '## Resumen' con conteo verificado. Operación 100% LECTURA.",
+      inputSchema: toJsonSchemaClean(AuditActivityDescriptionsSchema),
+    },
   ];
+}
+
+// ============================================================================
+// HELPERS DE RESOLUCIÓN
+// ============================================================================
+
+async function resolveProjectIdOptional(
+  projectId?: number,
+  projectName?: string,
+): Promise<number | undefined> {
+  if (projectId) return projectId;
+  if (!projectName || !projectName.trim()) return undefined;
+  const liveProjects = await catalogService.getProjects();
+  const q = projectName.toLowerCase().trim();
+  const found = liveProjects.find(
+    (p) =>
+      p.name?.toLowerCase().includes(q) ||
+      p.prefix?.toLowerCase() === q,
+  );
+  return found?.id;
 }
 
 // ============================================================================
@@ -1000,22 +1221,9 @@ export async function handleToolCall(
   switch (name) {
     case "track_get_sprint_work_items": {
       const parsed = GetSprintWorkItemsSchema.parse(args || {});
-      const liveProjects = await catalogService.getProjects();
-
-      let targetProjectId = parsed.projectId;
-      if (!targetProjectId && parsed.projectName) {
-        const resolved = catalogService.getProjects();
-        const found = (await resolved).find(
-          (p) =>
-            p.name?.toLowerCase().includes(parsed.projectName!.toLowerCase()) ||
-            p.prefix?.toLowerCase() === parsed.projectName!.toLowerCase(),
-        );
-        if (found) targetProjectId = found.id;
-      }
-
-      if (!targetProjectId) {
-        targetProjectId = env.DEFAULT_PROJECT_ID;
-      }
+      const targetProjectId =
+        (await resolveProjectIdOptional(parsed.projectId, parsed.projectName)) ||
+        env.DEFAULT_PROJECT_ID;
 
       return await sprintService.getSprintWorkItems(
         parsed.sprintId,
@@ -1026,61 +1234,43 @@ export async function handleToolCall(
 
     case "track_sync_sprints": {
       const parsed = SyncSprintsSchema.parse(args || {});
-      let targetProjectId = parsed.projectId;
-
-      if (!targetProjectId && parsed.projectName) {
-        const liveProjects = await catalogService.getProjects();
-        const found = liveProjects.find(
-          (p) =>
-            p.name?.toLowerCase().includes(parsed.projectName!.toLowerCase()) ||
-            p.prefix?.toLowerCase() === parsed.projectName!.toLowerCase(),
-        );
-        if (found) targetProjectId = found.id;
-      }
-
-      if (!targetProjectId) {
-        targetProjectId = env.DEFAULT_PROJECT_ID;
-      }
+      const targetProjectId =
+        (await resolveProjectIdOptional(parsed.projectId, parsed.projectName)) ||
+        env.DEFAULT_PROJECT_ID;
 
       return await sprintService.syncLatestSprintForProject(
         targetProjectId,
         parsed.sprintId,
+        parsed.fixSyncDates ?? false,
       );
     }
 
     case "track_get_my_activities": {
       const parsed = GetMyActivitiesSchema.parse(args || {});
-      let targetProjectId = parsed.projectId;
+      const targetProjectId = await resolveProjectIdOptional(
+        parsed.projectId,
+        parsed.projectName,
+      );
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
 
-      if (!targetProjectId && parsed.projectName) {
-        const liveProjects = await catalogService.getProjects();
-        const found = liveProjects.find(
-          (p) =>
-            p.name?.toLowerCase().includes(parsed.projectName!.toLowerCase()) ||
-            p.prefix?.toLowerCase() === parsed.projectName!.toLowerCase(),
-        );
-        if (found) targetProjectId = found.id;
-      }
-
-      let targetResponsibleId = parsed.responsibleId;
-      if (!targetResponsibleId && parsed.responsibleName) {
-        if (/^(yo|mi persona|mi|mismo)$/i.test(parsed.responsibleName.trim())) {
-          targetResponsibleId = authManager.getResponsibleId();
-        } else {
-          const liveResponsibles = await catalogService.getResponsibles();
-          const resolved = resolveResponsibleFromText(parsed.responsibleName, liveResponsibles);
-          targetResponsibleId = resolved.id;
-        }
-      }
-      if (!targetResponsibleId) {
-        targetResponsibleId = authManager.getResponsibleId();
-      }
-
-      return await activityService.getMyActivities(
-        targetResponsibleId,
+      const activities = await activityService.getMyActivities(
+        resolvedResp.id,
         parsed.status,
         targetProjectId,
       );
+
+      return {
+        serverCurrentDate: getCurrentMexicoDate(),
+        timeZone: "America/Mexico_City",
+        responsibleId: resolvedResp.id,
+        responsibleName: resolvedResp.name,
+        count: activities.length,
+        activities,
+      };
     }
 
     case "track_search_activities": {
@@ -1100,8 +1290,13 @@ export async function handleToolCall(
 
     case "track_get_metrics_and_balance": {
       const parsed = GetMetricsAndBalanceSchema.parse(args || {});
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
       return await timesheetService.getWorkBalanceMetrics(
-        parsed.responsibleId,
+        resolvedResp.id,
         parsed.period,
         parsed.startDate,
         parsed.endDate,
@@ -1119,7 +1314,13 @@ export async function handleToolCall(
 
     case "track_create_meeting": {
       const parsed = CreateMeetingSchema.parse(args || {});
-      return await meetingService.createMeeting(
+      const { attendeeIds, resolvedAttendees } = await resolveAttendeeIds({
+        ids: parsed.attendeeIds,
+        names: parsed.attendeeNames,
+        includeCurrentUserIfEmpty: true,
+      });
+
+      const result = await meetingService.createMeeting(
         {
           title: parsed.title,
           description: parsed.description,
@@ -1127,16 +1328,40 @@ export async function handleToolCall(
           durationMinutes: parsed.durationMinutes,
           location: parsed.location,
           type: parsed.type,
-          attendeeIds: parsed.attendeeIds,
+          attendeeIds,
           activityKey: parsed.activityKey,
         },
         parsed.dryRun,
       );
+
+      return {
+        ...result,
+        resolvedAttendees,
+        ...(parsed.dryRun
+          ? {
+              simulationNotice:
+                "La reunión NO fue guardada (dryRun: true). Reenvíe con dryRun: false para registrarla.",
+            }
+          : {}),
+      };
     }
 
     case "track_update_meeting": {
       const parsed = UpdateMeetingSchema.parse(args || {});
-      return await meetingService.updateMeeting(
+      let attendeeIdsToSend = parsed.attendeeIds;
+      let resolvedAttendees: Array<{ id: number; name: string }> | undefined;
+
+      if (parsed.attendeeIds !== undefined || parsed.attendeeNames !== undefined) {
+        const resolved = await resolveAttendeeIds({
+          ids: parsed.attendeeIds,
+          names: parsed.attendeeNames,
+          includeCurrentUserIfEmpty: false,
+        });
+        attendeeIdsToSend = resolved.attendeeIds;
+        resolvedAttendees = resolved.resolvedAttendees;
+      }
+
+      const result = await meetingService.updateMeeting(
         parsed.id,
         {
           title: parsed.title,
@@ -1147,11 +1372,13 @@ export async function handleToolCall(
           type: parsed.type,
           status: parsed.status,
           notes: parsed.notes,
-          attendeeIds: parsed.attendeeIds,
+          attendeeIds: attendeeIdsToSend,
           activityKey: parsed.activityKey,
         },
         parsed.dryRun,
       );
+
+      return resolvedAttendees ? { ...result, resolvedAttendees } : result;
     }
 
     case "track_delete_meeting": {
@@ -1161,31 +1388,47 @@ export async function handleToolCall(
 
     case "track_get_catalogs": {
       const parsed = GetCatalogsSchema.parse(args || {});
-      if (parsed.catalog === "projects")
-        return await catalogService.getProjects();
-      if (parsed.catalog === "services")
-        return await catalogService.getServices();
-      if (parsed.catalog === "products")
-        return await catalogService.getProducts();
-      if (parsed.catalog === "sprints")
-        return await catalogService.getSprints(parsed.projectId);
+      const serverCurrentDate = getCurrentMexicoDate();
+      const serverCurrentDateTime = getCurrentMexicoDateTimeIso();
+
+      if (parsed.catalog === "projects") {
+        const projects = await catalogService.getProjects();
+        return { serverCurrentDate, serverCurrentDateTime, projects };
+      }
+      if (parsed.catalog === "services") {
+        const services = await catalogService.getServices();
+        return { serverCurrentDate, serverCurrentDateTime, services };
+      }
+      if (parsed.catalog === "products") {
+        const products = await catalogService.getProducts();
+        return { serverCurrentDate, serverCurrentDateTime, products };
+      }
+      if (parsed.catalog === "sprints") {
+        const sprints = await catalogService.getSprints(parsed.projectId);
+        return { serverCurrentDate, serverCurrentDateTime, sprints };
+      }
       if (parsed.catalog === "responsibles") {
-        return await catalogService.getResponsibles();
+        const responsibles = await catalogService.getResponsibles();
+        return { serverCurrentDate, serverCurrentDateTime, responsibles };
       }
       if (parsed.catalog === "user") {
         await authManager.getValidToken();
         const user = authManager.getCachedResponsible();
         return {
+          serverCurrentDate,
+          serverCurrentDateTime,
           authenticatedUser: {
             id: authManager.getResponsibleId(),
             fullName: authManager.getResponsibleName(),
             username: getCurrentSession()?.username || env.AUTH_USERNAME || "usuario.sesion",
             defaultServiceId: authManager.getDefaultServiceId(),
-            details: user
-          }
+            details: user,
+          },
         };
       }
       const summary = await catalogService.getAllCatalogsSummary();
+      summary.serverCurrentDate = serverCurrentDate;
+      summary.serverCurrentDateTime = serverCurrentDateTime;
       summary.authenticatedUser = {
         id: authManager.getResponsibleId(),
         fullName: authManager.getResponsibleName(),
@@ -1198,12 +1441,12 @@ export async function handleToolCall(
     case "track_create_activity": {
       const parsed = CreateActivitySchema.parse(args || {});
 
-      // 1. Obtener proyectos, servicios y responsables activos dinámicamente
-      const liveProjects = await catalogService.getProjects();
-      const liveServices = await catalogService.getServices();
-      const liveResponsibles = await catalogService.getResponsibles();
+      const [liveProjects, liveServices, liveResponsibles] = await Promise.all([
+        catalogService.getProjects(),
+        catalogService.getServices(),
+        catalogService.getResponsibles(),
+      ]);
 
-      // 2. Inferencia dinámica sobre los datos en vivo (limpia correos y resuelve entidades)
       const inferred = inferActivityMetadata(
         parsed.description,
         liveProjects,
@@ -1211,39 +1454,24 @@ export async function handleToolCall(
         liveResponsibles,
       );
 
-      // Resolver proyecto objetivo por ID, por nombre/prefijo o por inferencia
-      let targetProjectId = parsed.projectId || inferred.projectId;
-      if (parsed.projectName) {
-        const foundProj = liveProjects.find(
-          (p) =>
-            p.name?.toLowerCase().includes(parsed.projectName!.toLowerCase()) ||
-            p.prefix?.toLowerCase() === parsed.projectName!.toLowerCase()
-        );
-        if (foundProj) targetProjectId = foundProj.id;
-      }
+      const targetProjectId =
+        (await resolveProjectIdOptional(parsed.projectId, parsed.projectName)) ||
+        inferred.projectId;
 
-      // Resolver responsable objetivo por ID, por nombre, por inferencia o por usuario logueado en la sesión activa ("yo")
-      let targetResponsibleId = parsed.responsibleId;
-      if (!targetResponsibleId && parsed.responsibleName) {
-        if (/^(yo|mi persona|mi|mismo)$/i.test(parsed.responsibleName.trim())) {
-          targetResponsibleId = authManager.getResponsibleId();
-        } else {
-          const resolvedResp = resolveResponsibleFromText(
-            parsed.responsibleName,
-            liveResponsibles,
-          );
-          targetResponsibleId = resolvedResp.id;
-        }
-      }
-      if (!targetResponsibleId) {
-        targetResponsibleId = authManager.getResponsibleId();
-      }
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
 
       const cleanedDescription = cleanEmailOrTicketText(parsed.description);
-      const standardizedTitle = formatStandardizedTitle(cleanedDescription, inferred.projectName);
+      const standardizedTitle = formatStandardizedTitle(
+        cleanedDescription,
+        inferred.projectName,
+      );
 
       const isCompleted = parsed.status === "Completed" || parsed.autoComplete;
-      const nowIso = new Date().toISOString();
+      const nowIso = getCurrentMexicoDateTimeIso();
 
       const payload: any = {
         description: standardizedTitle,
@@ -1252,7 +1480,7 @@ export async function handleToolCall(
         type: parsed.type || inferred.type,
         priority: parsed.priority || inferred.priority,
         estimatedHours: parsed.estimatedHours || inferred.estimatedHours || 2.0,
-        estimatedStartDate: parsed.estimatedStartDate,
+        estimatedStartDate: parsed.estimatedStartDate || nowIso,
         estimatedDeliveryDate: parsed.estimatedDeliveryDate,
         actualStartDate: isCompleted ? nowIso : undefined,
         actualCompletionDate: isCompleted ? nowIso : undefined,
@@ -1260,27 +1488,26 @@ export async function handleToolCall(
         productId: parsed.productId,
         notes: parsed.notes,
         support: parsed.support,
-        responsibleId: targetResponsibleId,
+        responsibleId: resolvedResp.id,
       };
 
       const creationResult = await activityService.createActivity(payload, parsed.dryRun);
 
-      // Avanzar etapas automáticamente si autoAdvanceStages o autoComplete es true
       if ((parsed.autoAdvanceStages || parsed.autoComplete) && creationResult) {
         const actId = creationResult.id || creationResult.simulatedActivityId;
         if (actId) {
           const stageAdvanceResult = await activityService.advanceAllProcessStages(
             actId,
-            targetResponsibleId,
+            resolvedResp.id,
             "Avance automático de etapas al crear/completar actividad",
             parsed.dryRun,
             parsed.productId,
-            parsed.autoComplete // Concluir formalmente al completar la última etapa
+            parsed.autoComplete,
           );
           return {
             ...creationResult,
             stageAdvancement: stageAdvanceResult,
-            message: `${creationResult.message || ''} Etapas de proceso avanzadas ${parsed.autoComplete ? 'y actividad completada ' : ''}automáticamente.`,
+            message: `${creationResult.message || ""} Etapas de proceso avanzadas ${parsed.autoComplete ? "y actividad completada " : ""}automáticamente.`,
           };
         }
       }
@@ -1290,27 +1517,22 @@ export async function handleToolCall(
 
     case "track_update_activity": {
       const parsed = UpdateActivitySchema.parse(args || {});
-      const liveProjects = await catalogService.getProjects();
-      const liveResponsibles = await catalogService.getResponsibles();
-
-      let targetProjectId = parsed.projectId;
-      if (!targetProjectId && parsed.projectName) {
-        const found = liveProjects.find(
-          (p) =>
-            p.name?.toLowerCase().includes(parsed.projectName!.toLowerCase()) ||
-            p.prefix?.toLowerCase() === parsed.projectName!.toLowerCase()
-        );
-        if (found) targetProjectId = found.id;
-      }
+      const targetProjectId = await resolveProjectIdOptional(
+        parsed.projectId,
+        parsed.projectName,
+      );
 
       let targetResponsibleId = parsed.responsibleId;
       if (!targetResponsibleId && parsed.responsibleName) {
-        const resolvedResp = resolveResponsibleFromText(parsed.responsibleName, liveResponsibles);
+        const resolvedResp = await resolveResponsibleId({
+          name: parsed.responsibleName,
+          allowDefaultToSession: false,
+        });
         targetResponsibleId = resolvedResp.id;
       }
 
       const isCompleted = parsed.status === "Completed" || parsed.autoComplete;
-      const nowIso = new Date().toISOString();
+      const nowIso = getCurrentMexicoDateTimeIso();
 
       const updateData: any = {
         description: parsed.description,
@@ -1340,23 +1562,35 @@ export async function handleToolCall(
         parsed.dryRun,
       );
 
+      let stageAdvanceResult: any = null;
       if (parsed.autoAdvanceStages && updateResult) {
         const numericId = await activityService.resolveNumericActivityId(parsed.id);
-        const stageAdvanceResult = await activityService.advanceAllProcessStages(
+        stageAdvanceResult = await activityService.advanceAllProcessStages(
           numericId,
           targetResponsibleId || authManager.getResponsibleId(),
           "Avance automático de etapas al actualizar actividad",
           parsed.dryRun,
-          parsed.productId
+          parsed.productId,
+          parsed.autoComplete,
         );
-        return {
-          ...updateResult,
-          stageAdvancement: stageAdvanceResult,
-          message: `${updateResult.message || ''} Etapas de proceso avanzadas automáticamente.`,
-        };
       }
 
-      return updateResult;
+      let closeResult: any = null;
+      if (parsed.autoComplete && !parsed.dryRun && !parsed.autoAdvanceStages) {
+        closeResult = await activityService.closeActivity(
+          parsed.id,
+          parsed.notes,
+          parsed.actualCompletionDate || nowIso,
+          false,
+          false,
+        );
+      }
+
+      return {
+        ...updateResult,
+        ...(stageAdvanceResult ? { stageAdvancement: stageAdvanceResult } : {}),
+        ...(closeResult ? { completion: closeResult } : {}),
+      };
     }
 
     case "track_get_process_stages": {
@@ -1374,10 +1608,55 @@ export async function handleToolCall(
     case "track_advance_process_stage": {
       const parsed = AdvanceProcessStageSchema.parse(args || {});
       const numericId = await activityService.resolveNumericActivityId(parsed.activityId);
+
+      // VALIDACIÓN COMPLETA ANTES DE MUTAR ETAPAS (Fix #2 y #3)
+      const resolvedAssigned = await resolveResponsibleId({
+        id: parsed.assignedToId,
+        name: parsed.assignedToName,
+        allowDefaultToSession: true,
+      });
+
+      if (parsed.workDate !== undefined) {
+        resolveEffectiveWorkDate(parsed.workDate);
+      }
+
+      let preparedWorkEntries: Array<{
+        notes?: string;
+        hoursWorked: number;
+        progressDelta?: number;
+        workDate?: string;
+        responsibleId: number;
+      }> | undefined;
+
+      if (parsed.workEntries && parsed.workEntries.length > 0) {
+        preparedWorkEntries = await Promise.all(
+          parsed.workEntries.map(async (entry, idx) => {
+            if (!entry.hoursWorked || entry.hoursWorked <= 0) {
+              throw new Error(`La mini-actividad #${idx + 1} debe tener hoursWorked > 0.`);
+            }
+            if (entry.workDate !== undefined) {
+              resolveEffectiveWorkDate(entry.workDate);
+            }
+            const entryResp = await resolveResponsibleId({
+              id: entry.responsibleId,
+              name: entry.responsibleName,
+              allowDefaultToSession: false,
+            }).catch(() => resolvedAssigned);
+            return {
+              notes: entry.notes || parsed.notes,
+              hoursWorked: entry.hoursWorked,
+              progressDelta: entry.progressDelta,
+              workDate: entry.workDate || parsed.workDate,
+              responsibleId: entryResp.id,
+            };
+          }),
+        );
+      }
+
       if (parsed.advanceAll) {
         return await activityService.advanceAllProcessStages(
           numericId,
-          parsed.assignedToId,
+          resolvedAssigned.id,
           parsed.notes,
           parsed.dryRun,
           undefined,
@@ -1386,29 +1665,51 @@ export async function handleToolCall(
           parsed.hoursWorked,
         );
       }
+
       if (!parsed.stageId) {
-        throw new Error("Debe especificar stageId o pasar advanceAll: true para avanzar automáticamente todas las etapas.");
+        throw new Error(
+          "Debe especificar stageId o pasar advanceAll: true para avanzar automáticamente todas las etapas.",
+        );
       }
+
       const advanceResult = await activityService.advanceProcessStage(
         numericId,
         parsed.stageId,
-        parsed.assignedToId,
+        resolvedAssigned.id,
         parsed.notes,
         parsed.dryRun,
+        parsed.forceNewCycle,
       );
 
-      let logResult = null;
-      if (parsed.progressDelta !== undefined || parsed.hoursWorked !== undefined) {
+      let logResult: any = null;
+      if (preparedWorkEntries && preparedWorkEntries.length > 0) {
+        const existingCollaboratorIds = Array.isArray(advanceResult?.collaborators)
+          ? advanceResult.collaborators.map((c: any) => c.responsibleId).filter(Boolean)
+          : [];
+        logResult = await activityService.registerStageWorkEntries({
+          activityId: numericId,
+          stageProgressId: advanceResult?.id,
+          stageAssignedToId: advanceResult?.assignedToId || resolvedAssigned.id,
+          existingCollaboratorIds,
+          entries: preparedWorkEntries,
+          autoDistributeProgress: parsed.autoDistributeProgress,
+          dryRun: parsed.dryRun,
+        });
+      } else if (
+        parsed.progressDelta !== undefined ||
+        parsed.hoursWorked !== undefined ||
+        parsed.workDate !== undefined
+      ) {
         const stageProgressId = advanceResult?.id;
         logResult = await timesheetService.logWorkHours(
           {
             activityId: numericId,
-            stageProgressId: parsed.dryRun ? undefined : stageProgressId,
+            stageProgressId: parsed.dryRun && !stageProgressId ? undefined : stageProgressId,
             hoursWorked: parsed.hoursWorked || 1.0,
-            workDate: new Date().toISOString(),
+            workDate: parsed.workDate,
             notes: parsed.notes || "Avance de etapa y registro de progreso",
-            progressDelta: parsed.progressDelta,
-            responsibleId: parsed.assignedToId,
+            progressDelta: parsed.progressDelta ?? 0,
+            responsibleId: resolvedAssigned.id,
           },
           parsed.dryRun,
         );
@@ -1429,12 +1730,18 @@ export async function handleToolCall(
     case "track_add_observation": {
       const parsed = AddObservationSchema.parse(args || {});
       const numericId = await activityService.resolveNumericActivityId(parsed.activityId);
+      const resolvedCollab = await resolveResponsibleId({
+        id: parsed.collaboratorId,
+        name: parsed.collaboratorName,
+        allowDefaultToSession: true,
+      });
       return await activityService.addObservation(
         numericId,
         parsed.type,
         parsed.content,
-        parsed.collaboratorId,
+        resolvedCollab.id,
         parsed.dryRun,
+        parsed.createdBy,
       );
     }
 
@@ -1451,19 +1758,12 @@ export async function handleToolCall(
 
     case "track_cancel_activity": {
       const parsed = CancelActivitySchema.parse(args || {});
-      return await activityService.cancelActivity(
-        parsed.id,
-        parsed.reason,
-        parsed.dryRun,
-      );
+      return await activityService.cancelActivity(parsed.id, parsed.reason, parsed.dryRun);
     }
 
     case "track_reopen_activity": {
       const parsed = ReopenActivitySchema.parse(args || {});
-      return await activityService.reopenActivity(
-        parsed.id,
-        parsed.dryRun,
-      );
+      return await activityService.reopenActivity(parsed.id, parsed.dryRun);
     }
 
     case "track_get_current_process_stage": {
@@ -1478,7 +1778,52 @@ export async function handleToolCall(
 
     case "track_log_work_hours": {
       const parsed = LogWorkHoursSchema.parse(args || {});
-      const numericId = parsed.activityId ? await activityService.resolveNumericActivityId(parsed.activityId) : undefined;
+      const numericId = parsed.activityId
+        ? await activityService.resolveNumericActivityId(parsed.activityId)
+        : undefined;
+
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
+
+      if (parsed.workEntries && parsed.workEntries.length > 0) {
+        if (!numericId) {
+          throw new Error("Debe proporcionar activityId cuando registra workEntries.");
+        }
+        const prepared = await Promise.all(
+          parsed.workEntries.map(async (entry) => {
+            const entryResp =
+              entry.responsibleId || entry.responsibleName
+                ? await resolveResponsibleId({
+                    id: entry.responsibleId,
+                    name: entry.responsibleName,
+                    allowDefaultToSession: true,
+                  })
+                : resolvedResp;
+            return {
+              notes: entry.notes || parsed.notes,
+              hoursWorked: entry.hoursWorked,
+              progressDelta: entry.progressDelta,
+              workDate: entry.workDate || parsed.workDate,
+              responsibleId: entryResp.id,
+            };
+          }),
+        );
+        return await activityService.registerStageWorkEntries({
+          activityId: numericId,
+          stageProgressId: parsed.stageProgressId,
+          entries: prepared,
+          autoDistributeProgress: parsed.autoDistributeProgress,
+          dryRun: parsed.dryRun,
+        });
+      }
+
+      if (!parsed.hoursWorked) {
+        throw new Error("Debe proporcionar hoursWorked o una lista workEntries.");
+      }
+
       return await timesheetService.logWorkHours(
         {
           activityId: numericId,
@@ -1486,8 +1831,8 @@ export async function handleToolCall(
           hoursWorked: parsed.hoursWorked,
           workDate: parsed.workDate,
           notes: parsed.notes,
-          progressDelta: parsed.progressDelta,
-          responsibleId: parsed.responsibleId,
+          progressDelta: parsed.progressDelta ?? 0,
+          responsibleId: resolvedResp.id,
         },
         parsed.dryRun,
       );
@@ -1523,8 +1868,13 @@ export async function handleToolCall(
 
     case "track_get_incidencias": {
       const parsed = GetIncidenciasSchema.parse(args || {});
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
       return await incidenceService.getIncidencias(
-        parsed.responsibleId,
+        resolvedResp.id,
         parsed.year,
         parsed.month,
       );
@@ -1532,9 +1882,14 @@ export async function handleToolCall(
 
     case "track_create_incidencia": {
       const parsed = CreateIncidenciaSchema.parse(args || {});
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
       return await incidenceService.createIncidencia(
         {
-          responsibleId: parsed.responsibleId,
+          responsibleId: resolvedResp.id,
           type: parsed.type,
           startDate: parsed.startDate,
           endDate: parsed.endDate,
@@ -1552,18 +1907,28 @@ export async function handleToolCall(
 
     case "track_add_stage_collaborator": {
       const parsed = AddStageCollaboratorSchema.parse(args || {});
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
       return await activityService.addStageCollaborator(
         parsed.progressId,
-        parsed.responsibleId,
+        resolvedResp.id,
         parsed.dryRun,
       );
     }
 
     case "track_remove_stage_collaborator": {
       const parsed = RemoveStageCollaboratorSchema.parse(args || {});
+      const resolvedCollab = await resolveResponsibleId({
+        id: parsed.collaboratorId,
+        name: parsed.collaboratorName,
+        allowDefaultToSession: false,
+      });
       return await activityService.removeStageCollaborator(
         parsed.progressId,
-        parsed.collaboratorId,
+        resolvedCollab.id,
         parsed.dryRun,
       );
     }
@@ -1580,7 +1945,17 @@ export async function handleToolCall(
 
     case "track_get_capacity_workload": {
       const parsed = GetCapacityWorkloadSchema.parse(args || {});
-      return await reportService.getCapacityWorkload(parsed);
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
+      return await reportService.getCapacityWorkload({
+        year: parsed.year,
+        month: parsed.month,
+        projectId: parsed.projectId,
+        responsibleId: resolvedResp.id,
+      });
     }
 
     case "track_get_app_issues": {
@@ -1657,6 +2032,159 @@ export async function handleToolCall(
     case "track_get_project_repositories": {
       const parsed = GetProjectRepositoriesSchema.parse(args || {});
       return await reportService.getProjectRepositories(parsed.projectId);
+    }
+
+    // --- NUEVAS TOOLS (1, 2, 3, 4, 5, 7, 8, 10 + AUDITORÍA) ---
+
+    case "track_get_weekly_report": {
+      const parsed = GetWeeklyReportSchema.parse(args || {});
+      const targetProjectId = await resolveProjectIdOptional(
+        parsed.projectId,
+        parsed.projectName,
+      );
+      let targetResponsibleId = parsed.responsibleId;
+      if (!targetResponsibleId && parsed.responsibleName) {
+        const resolvedResp = await resolveResponsibleId({
+          name: parsed.responsibleName,
+          allowDefaultToSession: false,
+        });
+        targetResponsibleId = resolvedResp.id;
+      }
+      return await reportService.getWeeklyReport({
+        year: parsed.year,
+        week: parsed.week,
+        projectId: targetProjectId,
+        productIds: parsed.productIds,
+        responsibleId: targetResponsibleId,
+        serviceIds: parsed.serviceIds,
+      });
+    }
+
+    case "track_get_executive_summary": {
+      const parsed = GetExecutiveSummarySchema.parse(args || {});
+      const targetProjectId = await resolveProjectIdOptional(
+        parsed.projectId,
+        parsed.projectName,
+      );
+      let targetResponsibleId = parsed.responsibleId;
+      if (!targetResponsibleId && parsed.responsibleName) {
+        const resolvedResp = await resolveResponsibleId({
+          name: parsed.responsibleName,
+          allowDefaultToSession: false,
+        });
+        targetResponsibleId = resolvedResp.id;
+      }
+      return await reportService.getExecutiveSummary({
+        year: parsed.year,
+        month: parsed.month,
+        week: parsed.week,
+        projectId: targetProjectId,
+        responsibleId: targetResponsibleId,
+        serviceIds: parsed.serviceIds,
+        productIds: parsed.productIds,
+      });
+    }
+
+    case "track_get_work_item_observations": {
+      const parsed = GetWorkItemObservationsSchema.parse(args || {});
+      return await workItemObservationService.getWorkItemObservations(parsed.workItemId);
+    }
+
+    case "track_add_work_item_observation": {
+      const parsed = AddWorkItemObservationSchema.parse(args || {});
+      let targetCollaboratorId = parsed.collaboratorId;
+      if (!targetCollaboratorId && parsed.collaboratorName) {
+        const resolvedCollab = await resolveResponsibleId({
+          name: parsed.collaboratorName,
+          allowDefaultToSession: true,
+        });
+        targetCollaboratorId = resolvedCollab.id;
+      }
+      return await workItemObservationService.addWorkItemObservation(
+        {
+          workItemId: parsed.workItemId,
+          type: parsed.type,
+          content: parsed.content,
+          severity: parsed.severity,
+          isDelay: parsed.isDelay,
+          delayDays: parsed.delayDays,
+          isRework: parsed.isRework,
+          collaboratorId: targetCollaboratorId,
+        },
+        parsed.dryRun,
+      );
+    }
+
+    case "track_list_activity_evidence": {
+      const parsed = ListActivityEvidenceSchema.parse(args || {});
+      return await evidenceService.listActivityEvidence(parsed.activityId);
+    }
+
+    case "track_delete_activity_evidence": {
+      const parsed = DeleteActivityEvidenceSchema.parse(args || {});
+      return await evidenceService.deleteActivityEvidence(
+        parsed.activityId,
+        parsed.evidenceId,
+        parsed.dryRun,
+      );
+    }
+
+    case "track_gitlab_create_issue": {
+      const parsed = GitLabCreateIssueSchema.parse(args || {});
+      const targetProjectId =
+        (await resolveProjectIdOptional(parsed.projectId, parsed.projectName)) ||
+        env.DEFAULT_PROJECT_ID;
+      return await gitlabService.createIssueFromWorkItem(
+        targetProjectId,
+        parsed.workItemId,
+        parsed.repositoryId,
+        parsed.dryRun,
+      );
+    }
+
+    case "track_get_deliverables": {
+      const parsed = GetDeliverablesSchema.parse(args || {});
+      return await deliverableService.getDeliverables(parsed.productId);
+    }
+
+    case "track_create_deliverable": {
+      const parsed = CreateDeliverableSchema.parse(args || {});
+      return await deliverableService.createDeliverable(
+        {
+          name: parsed.name,
+          requiresReview: parsed.requiresReview,
+          productId: parsed.productId,
+        },
+        parsed.dryRun,
+      );
+    }
+
+    case "track_get_performance_suggestions": {
+      const parsed = GetPerformanceSuggestionsSchema.parse(args || {});
+      const resolvedResp = await resolveResponsibleId({
+        id: parsed.responsibleId,
+        name: parsed.responsibleName,
+        allowDefaultToSession: true,
+      });
+      return await performanceService.getPerformanceSuggestions(
+        resolvedResp.id,
+        parsed.year,
+        parsed.month,
+      );
+    }
+
+    case "track_compare_cicd_jobs": {
+      const parsed = CompareCiCdJobsSchema.parse(args || {});
+      return await reportService.compareStandardCiCdJobs(parsed.repositoryId);
+    }
+
+    case "track_audit_activity_descriptions": {
+      const parsed = AuditActivityDescriptionsSchema.parse(args || {});
+      return await auditService.auditActivityDescriptions({
+        responsibleIds: parsed.responsibleIds,
+        year: parsed.year,
+        month: parsed.month,
+      });
     }
 
     default:
