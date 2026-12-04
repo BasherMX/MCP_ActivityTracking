@@ -29,7 +29,6 @@ export class DeliverableService {
 
   /**
    * Crea un nuevo entregable asociado a un producto.
-   * Soporta modo Dry-Run para validación sin escritura en producción.
    */
   public async createDeliverable(
     data: { name: string; requiresReview?: boolean; productId: number },
@@ -63,6 +62,54 @@ export class DeliverableService {
       logger.error('Error al crear entregable:', error?.response?.data || error?.message);
       throw error;
     }
+  }
+
+  /**
+   * Actualiza un entregable existente.
+   */
+  public async updateDeliverable(
+    id: number,
+    data: { name?: string; requiresReview?: boolean; productId?: number },
+    dryRun = false
+  ): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    if (isDryRun) {
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `PUT /api/v1/Deliverables/${id}`,
+        payloadPrepared: data,
+      };
+    }
+
+    await authManager.getValidToken();
+    const existing = await apiClient.get(`/api/v1/Deliverables/${id}`).then((r) => r.data).catch(() => ({}));
+    const payload = {
+      name: data.name ?? existing.name,
+      requiresReview: data.requiresReview ?? existing.requiresReview ?? false,
+      productId: data.productId ?? existing.productId,
+    };
+    const response = await apiClient.put(`/api/v1/Deliverables/${id}`, payload);
+    return response.data;
+  }
+
+  /**
+   * Elimina un entregable por su ID.
+   */
+  public async deleteDeliverable(id: number, dryRun = false): Promise<any> {
+    const isDryRun = dryRun !== undefined ? dryRun : env.DRY_RUN_MODE;
+    if (isDryRun) {
+      return {
+        dryRun: true,
+        status: 'SIMULATION_SUCCESS',
+        targetEndpoint: `DELETE /api/v1/Deliverables/${id}`,
+        id,
+      };
+    }
+
+    await authManager.getValidToken();
+    const response = await apiClient.delete(`/api/v1/Deliverables/${id}`);
+    return response.data || { deleted: true, id };
   }
 }
 

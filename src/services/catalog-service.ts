@@ -16,6 +16,13 @@ export class CatalogService {
   private cacheTimestamp: number = 0;
   private TTL = 5 * 60 * 1000; // 5 minutos de caché volátil en memoria
 
+  public invalidateCache(): void {
+    this.projectsCache = null;
+    this.servicesCache = null;
+    this.responsiblesCache = null;
+    this.cacheTimestamp = 0;
+  }
+
   /**
    * Obtiene la lista dinámica de proyectos activos en tiempo real desde la API.
    */

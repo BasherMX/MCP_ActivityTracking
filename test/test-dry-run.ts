@@ -3,6 +3,7 @@ import { handleToolCall, getToolDefinitions } from '../src/tools/index.js';
 import { formatStandardizedTitle } from '../src/utils/nlp-resolver.js';
 import { getCurrentMexicoDate, resolveEffectiveWorkDate } from '../src/utils/date-utils.js';
 import { resolveResponsibleId, resolveAttendeeIds } from '../src/utils/person-resolver.js';
+import { parseAndValidateProductMarkdown, PRODUCT_PROCESS_TEMPLATE_MD } from '../src/utils/product-template.js';
 import { authManager } from '../src/services/auth-manager.js';
 
 async function runDryRunTests() {
@@ -208,6 +209,65 @@ async function runDryRunTests() {
     dryRun: true,
   });
   assert.equal(resDeliv.dryRun, true);
+
+  console.log('\n=== TEST 13: Plantilla de Producto, Servicios, SSPTIC, Etapas y ProjectProcess ===');
+  const tplRes = await handleToolCall('track_get_product_process_template', {});
+  assert.ok(tplRes.templateMarkdown.includes('# Proceso:'));
+  assert.equal(tplRes.guidedWizardSteps.length, 5);
+
+  const tplParsed = parseAndValidateProductMarkdown(PRODUCT_PROCESS_TEMPLATE_MD);
+  assert.equal(tplParsed.isValid, true);
+  assert.equal(tplParsed.extractedStages.length, 3);
+  assert.equal(tplParsed.extractedDeliverables.length, 3);
+
+  const incompleteRes = await handleToolCall('track_create_product', {
+    name: 'Producto incompleto',
+    serviceId: 4,
+    processFlowMarkdown: '# Proceso: Borrador mínimo',
+    confirmIncompleteMarkdown: false,
+    dryRun: false,
+  });
+  assert.equal(incompleteRes.status, 'REQUIRES_CONFIRMATION');
+  assert.equal(incompleteRes.requiresConfirmation, true);
+  assert.ok(incompleteRes.missingSections.length > 0);
+
+  const cascadeProd = await handleToolCall('track_create_product', {
+    name: 'Flujos SDMX',
+    serviceId: 4,
+    processFlowMarkdown: PRODUCT_PROCESS_TEMPLATE_MD,
+    autoCreateStagesAndDeliverables: true,
+    dryRun: true,
+  });
+  assert.equal(cascadeProd.product.dryRun, true);
+  assert.equal(cascadeProd.createdStages.length, 3);
+  assert.equal(cascadeProd.createdDeliverables.length, 3);
+
+  const srvDry = await handleToolCall('track_create_service', { name: 'Servicio Demo', dryRun: true });
+  assert.equal(srvDry.dryRun, true);
+  const sspticLinkDry = await handleToolCall('track_ssptic_link', {
+    idServicio: 1,
+    mode: 'service',
+    localServiceId: 4,
+    dryRun: true,
+  });
+  assert.equal(sspticLinkDry.dryRun, true);
+  const stageDry = await handleToolCall('track_create_process_stage', {
+    productId: 1,
+    name: 'Análisis',
+    order: 1,
+    dryRun: true,
+  });
+  assert.equal(stageDry.dryRun, true);
+  const ppDry = await handleToolCall('track_manage_project_process', {
+    action: 'create',
+    projectId: 11,
+    productId: 1,
+    name: 'Proceso CI',
+    dryRun: true,
+  });
+  assert.equal(ppDry.dryRun, true);
+  const delivUpdDry = await handleToolCall('track_update_deliverable', { id: 1, name: 'Act', dryRun: true });
+  assert.equal(delivUpdDry.dryRun, true);
 
   console.log('\n>>> TODOS LOS TESTS DE DRY-RUN Y ESQUEMAS COMPLETADOS CON ÉXITO <<<');
 }
