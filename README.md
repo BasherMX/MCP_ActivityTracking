@@ -144,14 +144,16 @@ Respuesta esperada:
 Desde la raíz del repositorio, ejecute `actualizar-mcp-activity-tracking.cmd`.
 El script valida la ubicación, actualiza con `git pull --ff-only`, detiene y
 remueve el contenedor anterior, reconstruye la imagen y crea el contenedor con
-`--restart=always`, el archivo `.env`, transporte SSE y `DRY_RUN_MODE=false`.
+`--restart=always`, transporte SSE y `DRY_RUN_MODE=false`. Si existe `.env`,
+también lo carga de forma opcional; no es obligatorio porque la autenticación
+principal llega por sesión mediante `Authorization: Bearer`.
 También espera que el contenedor esté `running` y valida directamente
 `http://localhost:3333/health` con timeouts explícitos; no depende del estado
 `healthy` de Podman, ya que algunos entornos OCI ignoran `HEALTHCHECK`.
 
-El archivo `.env` debe existir previamente, no se modifica ni se imprime su
-contenido. Ante cualquier error el script se detiene, muestra el motivo y
-pausa la ventana para facilitar la revisión.
+Si existe `.env`, debe estar creado previamente; el script no lo modifica ni
+imprime su contenido. Ante cualquier error el script se detiene, muestra el
+motivo y pausa la ventana para facilitar la revisión.
 
 ---
 

@@ -18,9 +18,12 @@ if not exist "Dockerfile" (
     echo [ERROR] No se encontró Dockerfile en la raíz del repositorio.
     goto :fail
 )
-if not exist ".env" (
-    echo [ERROR] No se encontró .env. El archivo es necesario y no será creado ni modificado.
-    goto :fail
+set "ENV_FILE_ARGS="
+if exist ".env" (
+    set "ENV_FILE_ARGS=--env-file .env"
+    echo [INFO] Se usará .env para variables locales del contenedor.
+) else (
+    echo [INFO] No se encontró .env. El contenedor usará las variables del cliente MCP.
 )
 
 where git >nul 2>&1
@@ -71,8 +74,8 @@ if errorlevel 1 (
     goto :fail
 )
 
-echo [5/6] Iniciando el contenedor con .env (el contenido no se mostrará)...
-podman run -d --name "%CONTAINER_NAME%" --restart=always -p 3333:3333 --env-file ".env" -e MCP_TRANSPORT=sse -e PORT=3333 -e HOST=:: -e DRY_RUN_MODE=false "%IMAGE_NAME%"
+echo [5/6] Iniciando el contenedor...
+podman run -d --name "%CONTAINER_NAME%" --restart=always -p 3333:3333 %ENV_FILE_ARGS% -e MCP_TRANSPORT=sse -e PORT=3333 -e HOST=:: -e DRY_RUN_MODE=false "%IMAGE_NAME%"
 if errorlevel 1 (
     echo [ERROR] Falló el inicio del contenedor.
     goto :fail
@@ -104,7 +107,7 @@ goto :health_check
 :health_ok
 echo.
 echo [OK] MCP Activity Tracking actualizado y ejecutándose correctamente.
-echo [OK] El archivo .env se preservó sin imprimir su contenido.
+echo [OK] El archivo .env, si existía, no fue modificado ni mostrado.
 popd
 pause
 exit /b 0
