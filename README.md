@@ -153,7 +153,9 @@ También espera que el contenedor esté `running` y valida directamente
 
 Si existe `.env`, debe estar creado previamente; el script no lo modifica ni
 imprime su contenido. Ante cualquier error el script se detiene, muestra el
-motivo y pausa la ventana para facilitar la revisión.
+motivo y pausa la ventana para facilitar la revisión. La salida está organizada
+por etapas, con encabezados, mensajes de estado y un bloque de diagnóstico con
+los últimos logs del contenedor cuando la validación falla.
 
 ---
 
