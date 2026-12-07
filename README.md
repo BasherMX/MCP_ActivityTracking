@@ -147,6 +147,11 @@ remueve el contenedor anterior, reconstruye la imagen y crea el contenedor con
 `--restart=always`, transporte SSE y `DRY_RUN_MODE=false`. Si existe `.env`,
 también lo carga de forma opcional; no es obligatorio porque la autenticación
 principal llega por sesión mediante `Authorization: Bearer`.
+El contenedor se inicia escuchando en `0.0.0.0` para facilitar el acceso IPv4
+desde Windows/Podman. La validación interna de `/health` es la fuente principal;
+si el host no puede acceder al puerto publicado pero el servicio responde
+dentro del contenedor, el script muestra una advertencia y no marca el
+despliegue como fallido.
 También espera que el contenedor esté `running` y valida primero
 `http://127.0.0.1:3333/health` desde dentro del contenedor con `podman exec`
 (`wget`, disponible en Alpine). Si `curl.exe` está disponible, después valida

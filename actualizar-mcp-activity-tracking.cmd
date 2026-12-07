@@ -93,7 +93,7 @@ if errorlevel 1 (
 )
 
 call :section "5/6" "Iniciando el contenedor"
-podman run -d --name "%CONTAINER_NAME%" --restart=always -p 3333:3333 %ENV_FILE_ARGS% -e MCP_TRANSPORT=sse -e PORT=3333 -e HOST=:: -e DRY_RUN_MODE=false "%IMAGE_NAME%"
+podman run -d --name "%CONTAINER_NAME%" --restart=always -p 3333:3333 %ENV_FILE_ARGS% -e MCP_TRANSPORT=sse -e PORT=3333 -e HOST=0.0.0.0 -e DRY_RUN_MODE=false "%IMAGE_NAME%"
 if errorlevel 1 (
     call :error "Falló el inicio del contenedor."
     goto :fail
@@ -132,7 +132,12 @@ if "%INTERNAL_HEALTH%"=="1" if "%CURL_AVAILABLE%"=="0" goto :health_ok
 
 set /a HEALTH_ATTEMPTS+=1
 if %HEALTH_ATTEMPTS% GEQ 15 (
-    call :error "La validación de /health falló dentro del tiempo esperado."
+    if "%INTERNAL_HEALTH%"=="1" (
+        call :warning "El servicio responde dentro del contenedor, pero el puerto publicado no respondió desde Windows."
+        call :warning "El contenedor se considera operativo; revise la red de Podman si necesita acceso desde el host."
+        goto :health_ok
+    )
+    call :error "La validación de /health falló dentro del contenedor."
     if "%INTERNAL_HEALTH%"=="0" call :diagnostic_internal
     if "%CURL_AVAILABLE%"=="1" if "%INTERNAL_HEALTH%"=="1" call :diagnostic_curl
     echo.
@@ -178,6 +183,10 @@ exit /b 0
 
 :success
 echo %ESC%[32m[ OK ]%ESC%[0m %~1
+exit /b 0
+
+:warning
+echo %ESC%[33m[WARN]%ESC%[0m %~1
 exit /b 0
 
 :error
