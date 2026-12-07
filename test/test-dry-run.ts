@@ -153,7 +153,19 @@ async function runDryRunTests() {
   });
   assert.equal(resLog.dryRun, true);
   assert.equal(resLog.simulatedEntry.progressDelta, 0);
+  assert.match(resLog.simulatedEntry.workDate, /^\d{4}-\d{2}-\d{2}$/);
+  assert.doesNotMatch(resLog.simulatedEntry.workDate, /T/);
   assert.ok(resLog.retroactiveWarning);
+
+  console.log('\n=== TEST 5.1: workDate ISO se serializa como DateOnly en el payload ===');
+  const resIsoLog = await handleToolCall('track_log_work_hours', {
+    activityId: 105,
+    hoursWorked: 1,
+    workDate: '2026-01-10T18:30:00-06:00',
+    notes: 'Validación de contrato DateOnly',
+    dryRun: true,
+  });
+  assert.equal(resIsoLog.simulatedEntry.workDate, '2026-01-10');
 
   console.log('\n=== TEST 9: track_report_app_issue ("Bug", "Idea" y alias "Issue" -> "Bug") ===');
   const resIssueAlias = await handleToolCall('track_report_app_issue', {

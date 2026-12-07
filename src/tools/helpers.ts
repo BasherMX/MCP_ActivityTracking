@@ -39,7 +39,7 @@ export const WorkEntryItemSchema = z.object({
   workDate: z
     .string()
     .optional()
-    .describe("Fecha del trabajo (YYYY-MM-DD o ISO 8601). Si se omite, usa la fecha real actual en America/Mexico_City."),
+    .describe("Fecha del trabajo (YYYY-MM-DD o ISO 8601 de entrada). Se serializa al backend como DateOnly YYYY-MM-DD; si se omite, usa la fecha real actual en America/Mexico_City."),
   responsibleId: z
     .number()
     .int()

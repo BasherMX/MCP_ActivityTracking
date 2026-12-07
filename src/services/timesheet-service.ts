@@ -187,7 +187,8 @@ export class TimesheetService {
         targetEndpoint: `/api/v1/stage-work-entries/by-progress/${data.stageProgressId || 'AUTO_RESOLVED'}`,
         simulatedEntry: {
           hoursWorked: data.hoursWorked,
-          workDate: effectiveDate.workDate,
+          // El backend de StageWorkEntry recibe DateOnly, no un timestamp ISO.
+          workDate: effectiveDate.dateOnly,
           notes: data.notes,
           progressDelta: effectiveProgressDelta,
           responsibleId: activeRespId,
@@ -208,7 +209,10 @@ export class TimesheetService {
 
     const response = await apiClient.post(`/api/v1/stage-work-entries/by-progress/${stageId}`, {
       responsibleId: activeRespId,
-      workDate: effectiveDate.workDate,
+      // El contrato del backend es DateOnly (YYYY-MM-DD). La fecha ISO completa
+      // se usa únicamente para resolver correctamente la fecha local y el
+      // cálculo de retroactividad antes de construir el payload.
+      workDate: effectiveDate.dateOnly,
       hoursWorked: data.hoursWorked,
       notes: data.notes,
       progressDelta: effectiveProgressDelta,

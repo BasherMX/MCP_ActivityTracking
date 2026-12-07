@@ -168,6 +168,7 @@ export interface ActivityDto {
 
 export interface CreateStageWorkEntryDto {
   responsibleId?: number;
+  /** DateOnly requerido por el backend: YYYY-MM-DD (sin componente horario). */
   workDate: string;
   hoursWorked: number;
   notes?: string | null;
