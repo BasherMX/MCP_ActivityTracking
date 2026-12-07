@@ -147,9 +147,12 @@ remueve el contenedor anterior, reconstruye la imagen y crea el contenedor con
 `--restart=always`, transporte SSE y `DRY_RUN_MODE=false`. Si existe `.env`,
 también lo carga de forma opcional; no es obligatorio porque la autenticación
 principal llega por sesión mediante `Authorization: Bearer`.
-También espera que el contenedor esté `running` y valida directamente
-`http://localhost:3333/health` con timeouts explícitos; no depende del estado
-`healthy` de Podman, ya que algunos entornos OCI ignoran `HEALTHCHECK`.
+También espera que el contenedor esté `running` y valida primero
+`http://127.0.0.1:3333/health` desde dentro del contenedor con `podman exec`
+(`wget`, disponible en Alpine). Si `curl.exe` está disponible, después valida
+el puerto publicado desde el host con timeouts explícitos y conserva el error
+del último intento para el diagnóstico. No depende del estado `healthy` de
+Podman, ya que algunos entornos OCI ignoran `HEALTHCHECK`.
 
 Si existe `.env`, debe estar creado previamente; el script no lo modifica ni
 imprime su contenido. Ante cualquier error el script se detiene, muestra el

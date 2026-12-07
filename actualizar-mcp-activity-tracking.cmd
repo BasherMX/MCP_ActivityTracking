@@ -2,7 +2,10 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 title Activity Tracking MCP - Actualizador
-color 0B
+rem Mantiene un color de fondo compatible y usa ANSI para diferenciar cada tipo
+rem de mensaje (Windows 10/11 y Windows Terminal).
+color 07
+for /f "delims=" %%e in ('echo prompt $E^| cmd') do set "ESC=%%e"
 
 rem Este script debe ejecutarse desde cualquier ubicación mediante doble clic.
 rem %~dp0 apunta a la raíz del repositorio donde está este archivo.
@@ -51,8 +54,10 @@ if errorlevel 1 (
 )
 where curl.exe >nul 2>&1
 if errorlevel 1 (
-    call :error "curl.exe no está disponible para validar el endpoint de salud."
-    goto :fail
+    set "CURL_AVAILABLE=0"
+    call :info "curl.exe no está disponible; se validará la salud dentro del contenedor."
+) else (
+    set "CURL_AVAILABLE=1"
 )
 
 call :section "1/6" "Actualizando el repositorio"
@@ -96,6 +101,7 @@ if errorlevel 1 (
 
 call :section "6/6" "Validando estado y endpoint de salud"
 set /a HEALTH_ATTEMPTS=0
+set "CURL_ERROR_FILE=%TEMP%\mcp-activity-tracking-curl-error-%RANDOM%.log"
 :health_check
 set "CONTAINER_STATUS="
 for /f "delims=" %%S in ('podman inspect --format "{{.State.Status}}" "%CONTAINER_NAME%" 2^>nul') do set "CONTAINER_STATUS=%%S"
@@ -107,13 +113,28 @@ if /i not "%CONTAINER_STATUS%"=="running" (
     goto :fail
 )
 
-rem OCI puede ignorar HEALTHCHECK; la validación real se hace contra /health.
-curl.exe --fail --silent --show-error --connect-timeout 2 --max-time 5 http://127.0.0.1:3333/health >nul 2>&1
-if not errorlevel 1 goto :health_ok
+rem Primero se prueba el servicio desde la red del contenedor. Esto evita
+rem falsos negativos cuando Podman publica IPv6 (::) y curl usa otro binding.
+podman exec "%CONTAINER_NAME%" wget --no-verbose --tries=1 --timeout=3 -O - http://127.0.0.1:3333/health >nul 2>&1
+if errorlevel 1 (
+    set "INTERNAL_HEALTH=0"
+) else (
+    set "INTERNAL_HEALTH=1"
+)
+
+if "%INTERNAL_HEALTH%"=="1" if "%CURL_AVAILABLE%"=="1" (
+    rem La prueba desde host confirma que el puerto publicado es accesible.
+    rem Se conserva el stderr de la última ejecución para mostrar el motivo.
+    curl.exe --fail --silent --show-error --connect-timeout 2 --max-time 5 http://127.0.0.1:3333/health >nul 2>"%CURL_ERROR_FILE%"
+    if not errorlevel 1 goto :health_ok
+)
+if "%INTERNAL_HEALTH%"=="1" if "%CURL_AVAILABLE%"=="0" goto :health_ok
 
 set /a HEALTH_ATTEMPTS+=1
 if %HEALTH_ATTEMPTS% GEQ 15 (
-    call :error "/health no respondió correctamente dentro del tiempo esperado."
+    call :error "La validación de /health falló dentro del tiempo esperado."
+    if "%INTERNAL_HEALTH%"=="0" call :diagnostic_internal
+    if "%CURL_AVAILABLE%"=="1" if "%INTERNAL_HEALTH%"=="1" call :diagnostic_curl
     echo.
     call :diagnostic
     goto :fail
@@ -146,28 +167,41 @@ exit /b 1
 
 :section
 echo.
-echo ------------------------------------------------------------
-echo [%~1] %~2
-echo ------------------------------------------------------------
+echo %ESC%[33m------------------------------------------------------------%ESC%[0m
+echo %ESC%[33m[%~1] %~2%ESC%[0m
+echo %ESC%[33m------------------------------------------------------------%ESC%[0m
 exit /b 0
 
 :info
-echo [INFO] %~1
+echo %ESC%[36m[INFO]%ESC%[0m %~1
 exit /b 0
 
 :success
-echo [ OK ] %~1
+echo %ESC%[32m[ OK ]%ESC%[0m %~1
 exit /b 0
 
 :error
-echo [ERROR] %~1
+echo %ESC%[31m[ERROR]%ESC%[0m %~1
+exit /b 0
+
+:diagnostic_internal
+echo %ESC%[35m[DIAGNOSTICO]%ESC%[0m No respondió wget dentro del contenedor en http://127.0.0.1:3333/health.
+exit /b 0
+
+:diagnostic_curl
+echo %ESC%[35m[DIAGNOSTICO]%ESC%[0m Error de curl en el último intento contra el puerto publicado:
+if exist "%CURL_ERROR_FILE%" (
+    type "%CURL_ERROR_FILE%"
+) else (
+    echo No se pudo conservar la salida de error de curl.
+)
 exit /b 0
 
 :diagnostic
-echo [DIAGNOSTICO] Estado y puertos del contenedor:
+echo %ESC%[35m[DIAGNOSTICO]%ESC%[0m Estado y puertos del contenedor:
 podman ps -a --filter "name=%CONTAINER_NAME%" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 echo.
-echo [DIAGNOSTICO] Ultimos logs del contenedor:
+echo %ESC%[35m[DIAGNOSTICO]%ESC%[0m Ultimos logs del contenedor:
 echo ------------------------------------------------------------
 podman logs --tail 80 "%CONTAINER_NAME%"
 echo ------------------------------------------------------------

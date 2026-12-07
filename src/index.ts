@@ -311,8 +311,12 @@ async function main() {
         if (token || (username && password)) {
           runInSession(session, async () => {
             try {
-              await authManager.getValidToken();
-              logger.info(`Sesión SSE ${sessionId} pre-autenticada con éxito para '${username}'.`);
+              const validToken = await authManager.getValidToken();
+              if (validToken) {
+                logger.info(`Sesión SSE ${sessionId} pre-autenticada con éxito para '${username}'.`);
+              } else {
+                logger.warn(`No se pudo pre-autenticar '${username}': no se obtuvo un token válido.`);
+              }
             } catch (authErr: any) {
               logger.warn(`No se pudo pre-autenticar '${username}':`, authErr?.message);
             }
